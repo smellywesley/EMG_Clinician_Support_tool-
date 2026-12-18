@@ -1,0 +1,6 @@
+# Recordings and derived data are not distributed.
+*.wav
+*.WAV
+data/
+Output/
+__pycache__/
