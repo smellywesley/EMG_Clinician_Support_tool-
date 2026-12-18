@@ -1,12 +1,19 @@
 # Traceable flagging of neurogenic motor unit potentials in needle EMG
 
-Code for *A Traceable Decision-Support Tool for Flagging Neurogenic Motor Unit Potentials in Needle EMG: A Feasibility Study* (EMBC 2027 submission).
+Code for *A Traceable Decision-Support Tool for Flagging Neurogenic Motor Unit Potentials in Needle EMG: A Feasibility Study* (Muscle & Nerve manuscript, in preparation).
 
 | File | Purpose |
 |---|---|
-| `extraction_engine.py` | Frozen signal-processing engine used for every result in the paper (version V2.10.3B-R7.5). Detection, family sorting and the Table I family score. |
+| `extraction_engine.py` | Signal-processing engine (V2.10.4). Detection, family sorting, the Table I family score, and the two output modes below. |
 | `v22_clinical_governance.py` | Display/export helpers imported by the engine. |
 | `score_seconds.py` | Second-level evaluation reported in Results (flag rule, F1, Wilson CIs, AUC with recording-level bootstrap). |
+
+## Output modes
+
+- **Mode B (strict):** strict abnormal morphology only. An event must be count-eligible, have current evidence, be analysable, and belong to a supported recurrent family, with no review rule firing.
+- **Mode C (review):** everything in Mode B plus review candidates (analysability, ownership, or research-phenotype screens), each with a plain-English reason. Review candidates are for physician review only.
+
+V2.10.4 is the frozen V2.10.3B-R7.5 engine with the legacy modes (A, D gallery, E) and the legacy audit stages removed. Detection, family sorting and scoring are unchanged. The review layer was called Mode F in earlier versions; the ledger column `mode_f_visible` keeps that name.
 
 ## Method summary (engine parameters)
 
@@ -22,9 +29,11 @@ Code for *A Traceable Decision-Support Tool for Flagging Neurogenic Motor Unit P
 ## Running
 
 ```
-python extraction_engine.py --wav <recording.wav> --time-window <start>-<end> --output-base <out_dir>
+python extraction_engine.py --wav <recording.wav> --time-window <start>-<end> --output-base <out_dir> --stage full
 python score_seconds.py --recordings recordings.csv --families families.csv --events events/ --annotated annotated.csv
 ```
+
+`--stage full` runs all six stages (extract, govern, consolidate, validate, doctor, plot); `--stages` picks a subset (default extract, govern, consolidate). `--plots` takes `modeb`, `modec` or `all` (default).
 
 Input formats for `score_seconds.py` are documented in its header. Expected output on the study data:
 
@@ -43,7 +52,7 @@ Research decision support only. Flags are for physician review and are not a dia
 
 ## Integrity
 
-SHA-256 of `extraction_engine.py`: `f7766396df02f78f3436d4b4e9de118c9f687771888ff9a713f3b0c1bb269de1`
+SHA-256 of `extraction_engine.py`: `987e4b2acc15962d3bd35758cd021bbc0a2096e9cf0cff3f617a7138fef87c00`
 
 ## Licence
 

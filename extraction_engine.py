@@ -619,15 +619,6 @@ if 'install_v22_defaults' in globals() and install_v22_defaults is not None:
 # =============================================================================
 
 
-def load_wav(filepath):
-    import scipy.io.wavfile as wav
-    fs, data = wav.read(filepath, mmap=True)
-    if data.ndim > 1:
-        data = data[:, 0]
-    gc.collect()
-    data = data.astype(np.float32)
-    data = -(data / 32768.0) * 5000.0
-    return data, fs
 
 
 def bandpass_filter(data, fs):
@@ -2308,13 +2299,6 @@ def _v194_nms_peeled_rows(rows, fs):
     return kept
 
 
-def _v194_events_in_bin(master_event_table, bin_start_s, bin_end_s, include_suppressed=False, filter_salient=False):
-    return [
-        r for r in master_event_table
-        if (include_suppressed or not r.get('is_plot_suppressed', False))
-        and bin_start_s <= float(r['time_s']) < bin_end_s
-        and (not filter_salient or r.get('display_default', True))
-    ]
 
 
 def _plot_label_for_row(row, clinical_mode=False):
@@ -2460,30 +2444,8 @@ def _plot_label_for_row(row, clinical_mode=False):
     return lab if lab else ''
 
 
-def _v194_census_text_for_bin(master_event_table, bin_start_s, bin_end_s, filter_salient=False):
-    rows = _v194_events_in_bin(master_event_table, bin_start_s, bin_end_s,
-                               include_suppressed=False, filter_salient=filter_salient)
-    if not rows:
-        return 'No visible events'
-    counts = {}
-    for r in rows:
-        label = _plot_label_for_row(r, clinical_mode=True) or 'U'
-        if label.startswith('R'):
-            label = 'R'
-        counts[label] = counts.get(label, 0) + 1
-    return ' | '.join(f'{k}: {v}' for k, v in sorted(counts.items(), key=lambda x: _natural_registry_sort_key(x[0].replace('?', ''))))
 
 
-def _v194_f_text_for_bin(master_event_table, bin_start_s, bin_end_s, filter_salient=False):
-    rows = _v194_events_in_bin(master_event_table, bin_start_s, bin_end_s,
-                               include_suppressed=False, filter_salient=filter_salient)
-    groups = {}
-    for r in rows:
-        l2 = r.get('level_2_group', '')
-        l1 = r.get('level_1_label', '')
-        if l2.startswith('F'):
-            groups.setdefault(l2, set()).add(l1.replace('?', ''))
-    return ' | '.join(f"{g}: {' + '.join(sorted(v, key=_natural_registry_sort_key))}" for g, v in sorted(groups.items(), key=lambda x: _natural_registry_sort_key(x[0])))
 
 
 def _v194_color_for_event(row, units_data, cmap):
@@ -2798,527 +2760,18 @@ def write_v252_display_marker_table_csv(out_csv, marker_rows):
             writer.writerow({k: row.get(k, '') for k in fieldnames})
 
 
-def _v194_template_ids_for_bin(event_rows, units_data):
-    ids = []
-    for r in event_rows:
-        label = r.get('level_1_label', '')
-        if label.startswith('R') or label.startswith('U'):
-            continue
-        u = next((x for x in units_data if x.get('registry_id') == label), None)
-        if u is not None and int(u['unit_id']) not in ids:
-            ids.append(int(u['unit_id']))
-    return ids
 
 # =============================================================================
 # CORE HIGH-FIDELITY PLOTTING ROUTINES (MODE A, MODE E, MODE D)
 # =============================================================================
 
 
-def plot_v18_mode_a_bin_audit(
-    filt_roi, tkeo_sig, tkeo_noise, peaks_roi, assignments_roi, units_data,
-    bin_start_s, fs, roi_start, roi_end, out_path, engine, overflow=False,
-    event_registry_ids=None, rejected_cluster_map=None, f_groups=None, unit_to_f=None,
-    master_event_table=None, display_marker_table=None
-):
-    start_samp, end_samp, bin_start_s, bin_end_s = _bin_sample_bounds(
-        bin_start_s, fs, roi_start, len(filt_roi))
-    if end_samp <= start_samp:
-        return False
-    if master_event_table is None:
-        label_to_f = {u.get('registry_id'): unit_to_f.get(
-            int(u.get('unit_id'))) for u in units_data if unit_to_f}
-        master_event_table = build_master_event_table_v194(
-            peaks_roi, event_registry_ids, fs, roi_start, units_data, label_to_f)
-
-    t_axis = np.arange(start_samp, end_samp) / fs + roi_start
-    sig_bin = filt_roi[start_samp:end_samp]
-    tkeo_bin = tkeo_sig[start_samp:end_samp]
-    thresh_bin = tkeo_noise[start_samp:end_samp] * CFG['tkeo_sigma']
-    visible_rows = _v194_events_in_bin(
-        master_event_table, bin_start_s, bin_end_s, include_suppressed=False, filter_salient=False)
-
-    stable_ids = _v194_template_ids_for_bin(visible_rows, units_data)
-    max_cols = min(3, int(CFG.get('mode_a_max_templates_per_row', 3)))
-    n_templates = len(stable_ids)
-    template_rows = max(
-        1, int(np.ceil(n_templates / max_cols))) if n_templates else 1
-    total_rows = 4 + 2 * template_rows + 1
-    height_ratios = [0.34, 0.50, 2.50, 1.34] + \
-        sum(([2.18, 0.60] for _ in range(template_rows)), []) + [1.38]
-
-    base_height = 11.5
-    fig_height = base_height + (max(0, template_rows - 1) * 2.2)
-    fig = plt.figure(figsize=(16.5, fig_height))
-    gs = gridspec.GridSpec(
-        total_rows, max_cols, height_ratios=height_ratios, hspace=0.74, wspace=0.32)
-    cmap = plt.get_cmap('tab10')
-    ylim = float(CFG['mode_a_standard_ylim_uv'])
-    title_suffix = 'Overflow Companion Auto-Scaled View' if overflow else f'Fixed ±{ylim:.0f} µV View'
-
-    ax_title = fig.add_subplot(gs[0, :])
-    ax_title.axis('off')
-    ax_title.text(0.5, 0.55, f'Mode A V2.0 Analytical Audit | Exact Bin [{bin_start_s:.3f}, {bin_end_s:.3f})s | {title_suffix}',
-                  transform=ax_title.transAxes, ha='center', va='center', fontweight='bold', fontsize=15)
-    ax_header = fig.add_subplot(gs[1, :])
-    ax_header.axis('off')
-    census_text = _v194_census_text_for_bin(
-        master_event_table, bin_start_s, bin_end_s, filter_salient=False)
-    f_text = _v194_f_text_for_bin(
-        master_event_table, bin_start_s, bin_end_s, filter_salient=False)
-    ax_header.text(0.00, 0.70 if f_text else 0.50, census_text, transform=ax_header.transAxes,
-                   va='center', ha='left', fontsize=10, bbox=dict(facecolor='white', alpha=0.96, edgecolor='#333333', pad=3.0))
-    if f_text:
-        ax_header.text(0.00, 0.25, f_text, transform=ax_header.transAxes,
-                       va='center', ha='left', fontsize=9.2, color='#1b4965', fontweight='bold',
-                       bbox=dict(facecolor='#eef6ff', alpha=0.95, edgecolor='#93b7d8', pad=2.5))
-
-    ax_v = fig.add_subplot(gs[2, :])
-    ax_v.plot(t_axis, sig_bin, color='#333333', lw=1.0, label='Filtered EMG')
-    ax_v.axvline(bin_start_s, color='#C62828', lw=1.7,
-                 alpha=0.75, label='Bin Start')
-    ax_v.axvline(bin_end_s, color='#C62828', lw=1.1,
-                 alpha=0.45, ls='--', label='Exclusive Bin End')
-    _draw_event_table_markers_v194(
-        ax_v, visible_rows, filt_roi, units_data, cmap, fs, roi_start,
-        display_marker_table=display_marker_table, source_plot='ModeA', bin_start=bin_start_s)
-    if overflow:
-        max_abs = max(float(np.max(np.abs(sig_bin)))
-                      if len(sig_bin) else 1.0, 1.0)
-        ax_v.set_ylim(-1.10 * max_abs, 1.10 * max_abs)
-    else:
-        ax_v.set_ylim(-ylim, ylim)
-    ax_v.set_xlim(bin_start_s, bin_end_s)
-    ax_v.set_ylabel('Amplitude (µV)')
-    ax_v.tick_params(axis='x', labelbottom=False)
-    ax_v.grid(axis='y', alpha=0.20)
-    ax_v.legend(loc='upper left', bbox_to_anchor=(1.006, 1.0),
-                borderaxespad=0.0, fontsize=8, frameon=True)
-
-    ax_t = fig.add_subplot(gs[3, :], sharex=ax_v)
-    ax_t.plot(t_axis, tkeo_bin, color='#2E7D32', lw=1.0, label='TKEO Energy')
-    ax_t.plot(t_axis, thresh_bin, color='#D85A30',
-              lw=1.2, ls='--', label='Adaptive Threshold')
-    ax_t.set_ylabel('Energy')
-    ax_t.set_xlim(bin_start_s, bin_end_s)
-    ax_t.grid(axis='y', alpha=0.20)
-    ax_t.legend(loc='upper left', bbox_to_anchor=(1.006, 1.0),
-                borderaxespad=0.0, fontsize=8, frameon=True)
-
-    t_snip = np.linspace(-CFG['prov_pre_ms'], CFG['prov_post_ms'],
-                         len(units_data[0]['template'])) if units_data else np.array([])
-    row_base = 4
-    if n_templates == 0:
-        ax_empty = fig.add_subplot(
-            gs[row_base:row_base + 2 * template_rows, :])
-        ax_empty.text(0.5, 0.5, 'No active templates visible in this analytical bin.',
-                      ha='center', va='center', transform=ax_empty.transAxes, fontsize=12)
-        ax_empty.axis('off')
-    else:
-        for idx, uid in enumerate(stable_ids):
-            tr, tc = idx // max_cols, idx % max_cols
-            u_data = next(
-                (x for x in units_data if int(x['unit_id']) == uid), None)
-            if u_data is None:
-                continue
-            ax_w = fig.add_subplot(gs[row_base + 2 * tr, tc])
-            ax_txt = fig.add_subplot(gs[row_base + 2 * tr + 1, tc])
-            col = _registry_color(u_data, cmap)
-            _plot_template_with_metrics_v183(
-                ax_w, ax_txt, u_data, t_snip, col, engine, bin_start_s + 0.5, unit_to_f or {})
-        for idx in range(n_templates, template_rows * max_cols):
-            tr, tc = idx // max_cols, idx % max_cols
-            fig.add_subplot(
-                gs[row_base + 2 * tr:row_base + 2 * tr + 2, tc]).axis('off')
-
-    ax_r = fig.add_subplot(gs[-1, :])
-    raster_rows = visible_rows
-    if CFG.get('v21_enable', False):
-        raster_rows = _v21_filter_clinical_rows(
-            visible_rows, units_data=units_data, filt_roi=filt_roi, cfg=CFG)
-    if raster_rows:
-        labels = sorted({(_safe_str(r.get('v21_display_label')) or _plot_label_for_row(r, clinical_mode=True)) for r in raster_rows},
-                        key=lambda x: _natural_registry_sort_key(x.replace('?', '').replace('*', '').replace('†', '')))
-        y_map = {label: i for i, label in enumerate(labels)}
-        for r in raster_rows:
-            t_ev = float(r['time_s'])
-            label = _safe_str(r.get('v21_display_label')
-                              ) or _plot_label_for_row(r, clinical_mode=True)
-            if not label or label not in y_map:
-                continue
-            y = y_map[label]
-            col = _v21_color_for_display_label(label, plt.get_cmap('tab20')) if CFG.get(
-                'v21_enable', False) else _v194_color_for_event(r, units_data, cmap)
-            conf = _v21_assignment_confidence(
-                r, units_data) if CFG.get('v21_enable', False) else 1.0
-            alpha = 1.0 if conf >= CFG.get(
-                'v21_high_confidence_threshold', 0.80) else 0.58
-            ax_r.vlines(t_ev, ymin=y - 0.36, ymax=y + 0.36,
-                        color=col, alpha=alpha, lw=1.9)
-        ax_r.set_yticks(list(y_map.values()))
-        ax_r.set_yticklabels(labels, fontsize=8)
-        ax_r.set_ylim(-0.6, max(len(labels) - 0.4, 0.6))
-    else:
-        ax_r.set_yticks([])
-    ax_r.set_title('Mode A Bin Raster (V2.1 clinical subset: cumulative groups, moderate+ only)',
-                   fontweight='bold', fontsize=11, pad=7)
-    ax_r.set_xlim(bin_start_s, bin_end_s)
-    ax_r.grid(axis='x', alpha=0.18)
-
-    fig.subplots_adjust(left=0.055, right=0.865, top=0.985,
-                        bottom=0.065, hspace=0.74, wspace=0.32)
-    plt.savefig(out_path, dpi=int(CFG.get('v22l_plot_dpi', 200)),
-                bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-    return (float(np.max(np.abs(sig_bin))) if len(sig_bin) else 0.0) > ylim
 
 
-def _plot_full_roi_modee_timeline_from_events(ax, master_event_table, units_data, filt_roi, fs, roi_start, roi_end, bin_start_s, cfg):
-    """V2.5.4b Mode-E truth timeline.
-
-    Mode E is the clinical presentation layer, so its lower full-ROI raster must use
-    the same event-table display identity used by Mode-E markers/summary. When
-    consolidated plotting is active this means F/F-review/Review-Singleton rows,
-    not raw HS/MS/PC rows. Mode A remains raw/forensic.
-    """
-    if master_event_table is None:
-        ax.set_xlim(roi_start, roi_end)
-        ax.set_yticks([])
-        return
-
-    rows = []
-    for r in master_event_table:
-        try:
-            t = float(r.get('time_s', r.get(
-                'Time_s', r.get('Event_Time_s', 'nan'))))
-        except Exception:
-            continue
-        if not np.isfinite(t) or t < roi_start or t >= roi_end:
-            continue
-        if as_bool(r.get('is_plot_suppressed', False)):
-            continue
-        rows.append(r)
-
-    # Apply the same Mode-E visibility gate used in the bin-level Mode-E panel.
-    try:
-        if cfg.get('v22h_modee_enable', True):
-            rows = _v22h_filter_modee_rows(
-                rows, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=cfg)
-        elif cfg.get('v21_enable', False):
-            rows = _v21_filter_clinical_rows(
-                rows, units_data=units_data, filt_roi=filt_roi, cfg=cfg)
-    except Exception:
-        # Do not let a timeline audit helper break the clinical plot; fall back to ungated rows.
-        pass
-
-    timeline = {}
-    for r in rows:
-        try:
-            t = float(r.get('time_s', r.get(
-                'Time_s', r.get('Event_Time_s', 'nan'))))
-        except Exception:
-            continue
-        if not np.isfinite(t):
-            continue
-
-        # Priority order: consolidated clinical family first, then governed Mode-E label.
-        label = (
-            _safe_str(r.get('v254_clinical_display_family'))
-            or _safe_str(r.get('v253_clinical_display_family'))
-            or _safe_str(r.get('V22L_ModeE_Display_Row'))
-            or _safe_str(r.get('V22H_ModeE_Label'))
-            or _safe_str(r.get('v21_display_label'))
-            or _safe_str(r.get('display_label'))
-            or _safe_str(r.get('presentation_label'))
-            or _plot_label_for_row(r, clinical_mode=True)
-        )
-        label = _v22h_clean_label(label)
-        if not label or label.lower() == 'nan':
-            continue
-        timeline.setdefault(label, []).append(t)
-
-    labels = sorted(timeline.keys(), key=lambda x: _natural_registry_sort_key(
-        str(x).replace('?', '').replace('*', '').replace('†', '')))
-    if not labels:
-        ax.set_xlim(roi_start, roi_end)
-        ax.set_yticks([])
-        return
-
-    cmap20 = plt.get_cmap('tab20')
-    for idx, lab in enumerate(labels):
-        times = np.asarray(sorted(timeline.get(lab, [])), dtype=float)
-        if times.size == 0:
-            continue
-        ax.vlines(times, ymin=idx - 0.35, ymax=idx + 0.35,
-                  color=_v21_color_for_display_label(lab, cmap20), lw=1.65, alpha=0.96)
-
-    ax.axvspan(bin_start_s, bin_start_s + 1.0, color='#999999', alpha=0.22)
-    ax.axvline(bin_start_s, color='#C62828', lw=1.1, alpha=0.8)
-    ax.axvline(bin_start_s + 1.0, color='#C62828', lw=0.9, alpha=0.5, ls='--')
-    ax.set_xlim(roi_start, roi_end)
-    ax.set_ylim(-0.6, len(labels) - 0.4)
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels, fontsize=8)
-    ax.set_title('Full-ROI Mode E Clinical Timeline — consolidated clinical rows; grey window = current bin',
-                 fontweight='bold', fontsize=10.8, pad=10)
-    ax.grid(axis='x', alpha=0.15)
 
 
-def plot_v18_mode_e_clinical_bin(
-    filt_roi, peaks_roi, assignments_roi, bin_start_s, fs, roi_start, out_path,
-    units_data, overflow=False, roi_end=None, event_registry_ids=None,
-    rejected_cluster_map=None, f_groups=None, unit_to_f=None,
-    master_event_table=None, display_marker_table=None
-):
-    """Mode E V2.0: presentation sweep filtering out non-salient background units[cite: 185]."""
-    start_samp, end_samp, bin_start_s, bin_end_s = _bin_sample_bounds(
-        bin_start_s, fs, roi_start, len(filt_roi))
-    if end_samp <= start_samp:
-        return False
-    if roi_end is None:
-        roi_end = roi_start + len(filt_roi) / fs
-    if master_event_table is None:
-        label_to_f = {u.get('registry_id'): unit_to_f.get(
-            int(u.get('unit_id'))) for u in units_data if unit_to_f}
-        master_event_table = build_master_event_table_v194(
-            peaks_roi, event_registry_ids, fs, roi_start, units_data, label_to_f)
-
-    t_axis = np.arange(start_samp, end_samp) / fs + roi_start
-    sig_bin = filt_roi[start_samp:end_samp]
-
-    # V2.2h strict Mode-E gate.
-    # Start from unsuppressed plotted events to avoid parent/peeled-child duplicates.
-    # The gate then removes low-amplitude and analytical-only labels.
-    visible_rows_raw = _v194_events_in_bin(
-        master_event_table, bin_start_s, bin_end_s, include_suppressed=False, filter_salient=False)
-
-    if CFG.get('v22h_modee_enable', True):
-        visible_rows = _v22h_filter_modee_rows(
-            visible_rows_raw, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=CFG)
-    else:
-        visible_rows = _v194_events_in_bin(
-            master_event_table, bin_start_s, bin_end_s, include_suppressed=False, filter_salient=(not CFG.get('v21_enable', False)))
-        if CFG.get('v21_enable', False):
-            visible_rows = _v21_filter_clinical_rows(
-                visible_rows, units_data=units_data, filt_roi=filt_roi, cfg=CFG)
-
-    fig = plt.figure(figsize=(16, 9.35))
-    gs = gridspec.GridSpec(3, 1, height_ratios=[0.36, 2.70, 1.82], hspace=0.62)
-    cmap = plt.get_cmap('tab10')
-    ylim = float(CFG['mode_e_standard_ylim_uv'])
-    title_suffix = 'Overflow Companion Auto-Scaled View' if overflow else f'Fixed ±{ylim:.0f} µV View'
-    fig.suptitle(f'Mode E V2.0 Clinical Presentation | Triage Sweep Bin [{bin_start_s:.3f}, {bin_end_s:.3f})s | {title_suffix}',
-                 fontweight='bold', fontsize=14.5, y=0.975)
-
-    ax_header = fig.add_subplot(gs[0])
-    ax_header.axis('off')
-    if CFG.get('v22h_modee_enable', True):
-        census_text = _v22h_census_text_from_rows(visible_rows)
-        f_text = ''
-    elif CFG.get('v21_enable', False):
-        census_text = _v21_census_text_from_rows(visible_rows)
-        f_text = ''
-    else:
-        census_text = _v194_census_text_for_bin(
-            master_event_table, bin_start_s, bin_end_s, filter_salient=True)
-        f_text = _v194_f_text_for_bin(
-            master_event_table, bin_start_s, bin_end_s, filter_salient=True)
-    ax_header.text(0.00, 0.66, census_text, transform=ax_header.transAxes,
-                   va='center', ha='left', fontsize=10, bbox=dict(facecolor='white', alpha=0.96, edgecolor='#333333', pad=3.0))
-    if f_text:
-        ax_header.text(0.00, 0.20, f_text, transform=ax_header.transAxes,
-                       va='center', ha='left', fontsize=9.0, color='#1b4965', fontweight='bold',
-                       bbox=dict(facecolor='#eef6ff', alpha=0.95, edgecolor='#93b7d8', pad=2.4))
-
-    ax = fig.add_subplot(gs[1])
-    ax.plot(t_axis, sig_bin, color='black', lw=1.05, label='Filtered EMG')
-    ax.axhline(0, color='gray', lw=0.7, ls='--', alpha=0.65)
-    ax.axvline(bin_start_s, color='#C62828', lw=1.7,
-               alpha=0.75, label='Inclusive Start')
-    ax.axvline(bin_end_s, color='#C62828', lw=1.2,
-               alpha=0.45, ls='--', label='Exclusive End')
-    if CFG.get('mode_e_show_10ms_grid', True):
-        for gt in np.arange(bin_start_s, bin_end_s + 1e-9, 0.01):
-            ax.axvline(gt, color='gray', lw=0.35, ls='--', alpha=0.15)
-
-    _draw_event_table_markers_v194(
-        ax, visible_rows, filt_roi, units_data, cmap, fs, roi_start,
-        display_marker_table=display_marker_table, source_plot='ModeE', bin_start=bin_start_s)
-    if overflow:
-        max_abs = max(float(np.max(np.abs(sig_bin)))
-                      if len(sig_bin) else 1.0, 1.0)
-        ax.set_ylim(-1.10 * max_abs, 1.10 * max_abs)
-    else:
-        ax.set_ylim(-ylim, ylim)
-    ax.set_xlim(bin_start_s, bin_end_s)
-    ax.set_ylabel('Amplitude (µV)')
-    ax.grid(axis='y', alpha=0.20)
-
-    ax_timeline = fig.add_subplot(gs[2])
-    if master_event_table is not None:
-        _plot_full_roi_modee_timeline_from_events(
-            ax_timeline, master_event_table, units_data, filt_roi, fs, roi_start, roi_end, bin_start_s, CFG)
-    else:
-        if CFG.get('v22h_modee_enable', True):
-            timeline_units = _v22h_modee_timeline_units(units_data, cfg=CFG)
-        else:
-            timeline_units = [u for u in units_data if u.get(
-                'display_default', True)]
-        _plot_full_roi_timeline(ax_timeline, timeline_units,
-                                roi_start, roi_end, bin_start_s, cmap)
-    fig.subplots_adjust(left=0.060, right=0.865, top=0.900,
-                        bottom=0.075, hspace=0.62)
-    plt.savefig(out_path, dpi=int(CFG.get('v22l_plot_dpi', 200)),
-                bbox_inches='tight', facecolor='white')
-
-    if CFG.get('v22h_modee_enable', True):
-        _v22h_export_modee_visibility_audit(
-            os.path.dirname(out_path) or '.', visible_rows_raw, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=CFG)
-
-    plt.close(fig)
-    return (float(np.max(np.abs(sig_bin))) if len(sig_bin) else 0.0) > ylim
 
 
-def plot_v183_mode_d_grouped_template_gallery(units_data, fs, out_path, f_groups, unit_to_f):
-    """Mode D V2.0: Organized hierarchical template display gallery."""
-    eligible_units = [u for u in units_data if ('Stable' in u.get('class', '')) or u.get(
-        'class') in ['Pathological Candidate', 'Low-SNR Recurrent Candidate']]
-    if not eligible_units:
-        return
-
-    grouped_ids = {int(u['unit_id']) for g in f_groups for u in g['members']}
-    sections = []
-
-    # Section 1: Prioritized signal-derived recurrent families
-    for g in f_groups:
-        members = [u for u in g['members'] if int(
-            u['unit_id']) in {int(x['unit_id']) for x in eligible_units}]
-        members = sorted(
-            members, key=lambda u: _natural_registry_sort_key(u.get('registry_id')))
-        if members:
-            sections.append({
-                'title': f"{g['group_name']} | Signal-Derived Recurrent Family | Members: {' + '.join([u['registry_id'] for u in members])}",
-                'subtitle': 'Algorithm-proposed signal-derived grouping; Level-1 variant metrics remain traceable and require physician review',
-                'units': members, 'is_group': True, 'kind': 'family'
-            })
-
-    # Section 2: Ungrouped Clinically Salient Abnormal Units
-    salient_stable = [u for u in eligible_units if int(u['unit_id']) not in grouped_ids and (
-        'Stable' in u.get('class', '')) and u.get('display_class') == 'Clinically Salient']
-    if salient_stable:
-        sections.append({
-            'title': 'Ungrouped Clinically Salient Stable Families',
-            'subtitle': 'Abnormal-looking morphology waveforms flagged for direct presentation review',
-            'units': sorted(salient_stable, key=lambda u: _natural_registry_sort_key(u.get('registry_id'))),
-            'is_group': False, 'kind': 'salient_stable'
-        })
-
-    # Section 3: Pathological / Low-SNR Review Candidates
-    review_candidates = [u for u in eligible_units if int(u['unit_id']) not in grouped_ids and u.get(
-        'class') in ['Pathological Candidate', 'Low-SNR Recurrent Candidate']]
-    if review_candidates:
-        sections.append({
-            'title': 'Pathological / Low-SNR Review Candidates',
-            'subtitle': 'Extracted candidate structures requiring reviewer evaluation',
-            'units': sorted(review_candidates, key=lambda u: _natural_registry_sort_key(u.get('registry_id'))),
-            'is_group': False, 'kind': 'pc'
-        })
-
-    # Section 4: Background Reference Appendix (Dark Matter)
-    background_stable = [u for u in eligible_units if int(u['unit_id']) not in grouped_ids and (
-        'Stable' in u.get('class', '')) and u.get('display_class') == 'Background Simple']
-    if background_stable:
-        sections.append({
-            'title': 'Background Simple Families (Tracked but Hidden Appendix)',
-            'subtitle': 'Physiologically normal reference templates preserved to safeguard peeling math integrity',
-            'units': sorted(background_stable, key=lambda u: _natural_registry_sort_key(u.get('registry_id'))),
-            'is_group': False, 'kind': 'normal'
-        })
-
-    cols = min(3, int(CFG.get('mode_d_max_templates_per_row', 3)))
-    total_rows = 0
-    section_layout = []
-    for sec in sections:
-        unit_rows = int(np.ceil(len(sec['units']) / cols))
-        start = total_rows
-        total_rows += 1 + unit_rows * 2
-        section_layout.append((sec, start, unit_rows))
-
-    fig_height = max(8.5, 2.0 + total_rows * 1.55)
-    fig = plt.figure(figsize=(16.5, fig_height))
-    height_ratios = []
-    for _, _, rows in section_layout:
-        height_ratios.extend([0.34] + [1.44, 0.42] * rows)
-    gs = gridspec.GridSpec(
-        total_rows, cols, height_ratios=height_ratios, hspace=0.62, wspace=0.36)
-    cmap = plt.get_cmap('tab10')
-    t_snip = np.linspace(-CFG['prov_pre_ms'], CFG['prov_post_ms'],
-                         len(eligible_units[0]['template']))
-    section_axes = []
-
-    for sec, start, unit_rows in section_layout:
-        ax_hdr = fig.add_subplot(gs[start, :])
-        ax_hdr.axis('off')
-        face, edge, color = ('#eef6ff', '#5b8db8', '#1b4965') if sec['is_group'] else (('#fff7e6', '#d99000', '#8a5a00') if sec['kind'] == 'pc' else (
-            ('#f5f5f5', '#9e9e9e', '#333333') if sec['kind'] == 'normal' else ('#f8f3ff', '#9b7bd3', '#51327a')))
-        ax_hdr.text(0.00, 0.62, sec['title'], transform=ax_hdr.transAxes, ha='left', va='center', fontsize=10.8,
-                    fontweight='bold', color=color, bbox=dict(facecolor=face, edgecolor=edge, alpha=0.98, pad=4.0))
-        ax_hdr.text(0.00, 0.10, sec['subtitle'], transform=ax_hdr.transAxes,
-                    ha='left', va='center', fontsize=8.4, color='#555555')
-        axes_for_section = [ax_hdr] if sec.get('is_group') else []
-
-        for idx, u in enumerate(sec['units']):
-            r = idx // cols
-            units_this_row = min(cols, len(sec['units']) - r * cols)
-            c = ((cols - units_this_row) // 2) + (idx % cols)
-            ax_w = fig.add_subplot(gs[start + 1 + 2 * r, c])
-            ax_txt = fig.add_subplot(gs[start + 2 + 2 * r, c])
-            col = _registry_color(u, cmap)
-            metrics = u['template_metrics']
-            stats = u['stats']
-            ttl = f"{u['registry_id']} | {u['morphology_tag']}"
-
-            ax_w.plot(t_snip, u['template'], color=col, lw=2.45)
-            ax_w.axvspan(t_snip[0], t_snip[u['onset']],
-                         color='gray', alpha=0.18)
-            ax_w.axvspan(t_snip[u['offset']], t_snip[-1],
-                         color='gray', alpha=0.18)
-            ax_w.axvline(0, color='gray', lw=0.7, ls='--', alpha=0.65)
-            ax_w.set_title(ttl, color=col, fontsize=9.0,
-                           fontweight='bold', pad=3)
-            ax_w.grid(True, alpha=0.18)
-
-            gen_flag = 'Generator' if u.get(
-                'is_likely_independent_generator', False) else 'Family'
-            txt = (f"n={u['n_events']} | Rate={stats['mean_rate_hz']:.1f}Hz | {gen_flag}\\n"
-                   f"A={metrics['amp_uv']:.1f}µV | D={metrics['dur_ms']:.1f}ms | Ph={metrics['phases']} | Turns={metrics['turns']}")
-            ax_txt.axis('off')
-            ax_txt.text(0.5, 0.55, txt, ha='center', va='center', transform=ax_txt.transAxes,
-                        fontsize=7.9, bbox=dict(facecolor='white', alpha=0.94, edgecolor='#bbbbbb', pad=2.4))
-            axes_for_section.extend([ax_w, ax_txt])
-        section_axes.append((sec, axes_for_section))
-
-    fig.suptitle('Mode D V2.0: Quantitative Family Display Gallery',
-                 fontweight='bold', fontsize=16, y=0.988)
-    fig.subplots_adjust(left=0.055, right=0.985, top=0.945,
-                        bottom=0.045, hspace=0.62, wspace=0.36)
-    try:
-        from matplotlib.patches import Rectangle
-        fig.canvas.draw()
-        for sec, axes_list in section_axes:
-            if not sec['is_group'] or not axes_list:
-                continue
-            bboxes = [ax.get_position() for ax in axes_list]
-            x0, y0 = min(bb.x0 for bb in bboxes) - \
-                0.018, min(bb.y0 for bb in bboxes) - 0.018
-            x1, y1 = max(bb.x1 for bb in bboxes) + \
-                0.018, max(bb.y1 for bb in bboxes) + 0.018
-            fig.patches.append(Rectangle((x0, y0), x1 - x0, y1 - y0,
-                               transform=fig.transFigure, fill=False, edgecolor='#5b8db8', linewidth=1.8))
-    except Exception:
-        pass
-    plt.savefig(out_path, dpi=int(CFG.get('v22l_plot_dpi', 200)),
-                bbox_inches='tight', facecolor='white')
-    plt.close(fig)
 
 # =============================================================================
 # V2.0 PHASE 1B-M: DUAL-WINDOW qEMG EXTRACTOR (MEASUREMENT-TRUTH WITH AUDIT)
@@ -3617,567 +3070,24 @@ class qEMG_Feature_Extractor:
 # =============================================================================
 
 
-def calc_union_r(snip, temp, snip_on, snip_off, temp_on, temp_off):
-    """Calculate correlation over union of active windows (with lag tolerance for jitter)."""
-    if len(snip) != len(temp):
-        return np.nan
-    union_on = min(snip_on, temp_on)
-    union_off = max(snip_off, temp_off)
-    if union_off <= union_on or (union_off - union_on) < 3:
-        return np.nan
-    act_snip = snip[union_on:union_off+1]
-    act_temp = temp[union_on:union_off+1]
-    if np.std(act_snip) < 1e-9 or np.std(act_temp) < 1e-9:
-        return 0.0
-    return safe_corrcoef(act_snip, act_temp)
 
 
-def write_v20_phase1BM_event_qemg(output_dir, master_event_table, units_data, filt_roi, fs, CFG):
-    """V2.0 Phase 1B-M: Event-level dual-window qEMG with full provenance and correlation audit."""
-    path = os.path.join(output_dir, 'V2_0_Phase1BM_Event_qEMG_Features.csv')
-    qemg = qEMG_Feature_Extractor_V1BM(fs)
-
-    fieldnames = [
-        'Event_ID', 'Time_s', 'ROI_Sample_Idx', 'Level_1_Label', 'Level_2_Group', 'Presentation_Label',
-        'Source', 'Parent_Event_ID', 'Certainty_Status', 'Used_For_Clean_Stats', 'Used_For_Review_Stats',
-        'Is_Plot_Suppressed', 'Suppressed_By', 'Veto_Reason', 'Feature_Status', 'Unit_ID', 'Registry_ID', 'Unit_Class',
-
-        'Core_Amplitude_uV', 'Core_Duration_ms', 'Core_Phases', 'Core_Turns', 'Core_Area_uV_ms',
-        'Clinical_Amplitude_uV', 'Clinical_Duration_ms', 'Clinical_Phases', 'Clinical_Turns', 'Clinical_Area_uV_ms',
-        'Late_Area_uV_ms', 'Late_Area_Ratio', 'Clinical_to_Core_Duration_Ratio', 'Late_Component_Flag', 'Late_Component_Reason',
-
-        'Extraction_Window_ms', 'Local_Noise_uV', 'Phase_Deadband_uV', 'Turn_Threshold_uV', 'Peak_Polarity',
-        'Boundary_Clipped_Flag', 'Envelope_Used', 'Envelope_Extension_ms', 'Clinical_Stop_Threshold_uV',
-
-        'Event_R_To_Template_Full', 'Event_R_To_Template_Core', 'Event_R_To_Template_Clinical', 'R_Delta_FullMinusClin'
-    ]
-
-    unit_lookup = {u['unit_id']: u for u in units_data}
-    w_pre = int(CFG['prov_pre_ms'] * fs / 1000.0)
-    w_post = int(CFG['prov_post_ms'] * fs / 1000.0)
-    event_features_map = {}
-
-    # Pre-calculate true template bounds
-    template_bounds = {}
-    for uid, u in unit_lookup.items():
-        if 'template' in u:
-            ns_temp = u.get('noise_level_uv', 15.0)
-            _, t_c_on, t_c_off, t_clin_on, t_clin_off = qemg.extract_event_features(
-                u['template'], ns_temp)
-            template_bounds[uid] = (t_c_on, t_c_off, t_clin_on, t_clin_off)
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for r in master_event_table:
-            uid = r['unit_id']
-            u = unit_lookup.get(uid)
-            p = r['roi_sample_idx']
-
-            row = {
-                'Event_ID': r.get('event_id', ''), 'Time_s': f"{float(r.get('time_s', 0.0)):.5f}",
-                'ROI_Sample_Idx': p, 'Level_1_Label': r.get('level_1_label', ''),
-                'Level_2_Group': r.get('level_2_group', ''), 'Presentation_Label': r.get('display_label', ''),
-                'Source': r.get('source', ''), 'Parent_Event_ID': r.get('parent_event_id', ''),
-                'Certainty_Status': r.get('certainty_status', ''), 'Used_For_Clean_Stats': str(r.get('used_for_clean_stats', False)),
-                'Used_For_Review_Stats': str(r.get('used_for_review_stats', False)), 'Is_Plot_Suppressed': str(r.get('is_plot_suppressed', False)),
-                'Suppressed_By': r.get('suppressed_by', ''), 'Veto_Reason': r.get('veto_reason', ''),
-                'Unit_ID': uid, 'Registry_ID': u.get('registry_id', '') if u else '', 'Unit_Class': u.get('class', '') if u else ''
-            }
-
-            if p - w_pre < 0 or p + w_post >= len(filt_roi):
-                row['Feature_Status'] = 'OUT_OF_BOUNDS'
-                writer.writerow(row)
-                continue
-
-            snip = filt_roi[p - w_pre:p + w_post]
-            ns = u.get('noise_level_uv', 15.0) if u else 15.0
-            feats, c_on, c_off, clin_on, clin_off = qemg.extract_event_features(
-                snip, ns)
-            row['Feature_Status'] = 'VALID'
-
-            r_full, r_core, r_clin = np.nan, np.nan, np.nan
-            if u and uid in template_bounds and len(u['template']) == len(snip):
-                t_c_on, t_c_off, t_clin_on, t_clin_off = template_bounds[uid]
-                r_full = safe_corrcoef(snip, u['template'])
-                r_core = calc_union_r(
-                    snip, u['template'], c_on, c_off, t_c_on, t_c_off)
-                r_clin = calc_union_r(
-                    snip, u['template'], clin_on, clin_off, t_clin_on, t_clin_off)
-
-            feats['Event_R_To_Template_Full'] = f"{r_full:.3f}" if np.isfinite(
-                r_full) else ""
-            feats['Event_R_To_Template_Core'] = f"{r_core:.3f}" if np.isfinite(
-                r_core) else ""
-            feats['Event_R_To_Template_Clinical'] = f"{r_clin:.3f}" if np.isfinite(
-                r_clin) else ""
-            feats['R_Delta_FullMinusClin'] = f"{(r_full - r_clin):.3f}" if np.isfinite(
-                r_full) and np.isfinite(r_clin) else ""
-
-            for k, v in feats.items():
-                if k in fieldnames:
-                    row[k] = f"{v:.2f}" if isinstance(v, float) else v
-            writer.writerow(row)
-            event_features_map.setdefault(uid, []).append(row)
-
-    return path, event_features_map
 
 
-def write_v20_phase1BM_family_qemg(output_dir, units_data, event_features_map, CFG):
-    """V2.0 Phase 1B-M: Family-level aggregated qEMG with rich recommended status."""
-    path = os.path.join(output_dir, 'V2_0_Phase1BM_Family_qEMG_Features.csv')
-    fieldnames = [
-        'Registry_ID', 'Unit_ID', 'Unit_Class', 'Level_2_Group', 'N_Events', 'N_Clean', 'N_Review',
-        'First_Event_Time_s', 'Last_Event_Time_s', 'Family_Age_s',
-        'Median_Local_Noise_uV', 'Median_Phase_Deadband_uV',
-
-        'Median_Core_Amplitude_uV', 'Median_Clinical_Amplitude_uV', 'Median_Amp_To_Noise_Ratio',
-        'Core_Amplitude_CV', 'Clinical_Amplitude_CV', 'SNR_Stability_Status',
-
-        'Median_Core_Duration_ms', 'Median_Clinical_Duration_ms',
-        'Core_Duration_CV', 'Clinical_Duration_CV',
-
-        'Median_Clinical_Area_uV_ms', 'Clinical_Area_CV',
-
-        'Core_Phase_Mode', 'Clinical_Phase_Mode', 'Clinical_Polyphasic_Fraction',
-        'Core_Turn_Mode', 'Clinical_Turn_Mode', 'Clinical_High_Turn_Fraction',
-
-        'Late_Component_Fraction', 'Boundary_Clipped_Fraction', 'Envelope_Used_Fraction',
-        'Median_R_To_Template_Core', 'Median_R_To_Template_Clinical', 'Median_R_Delta_FullMinusClin',
-        'Recommended_Status', 'Recommendation_Rationale'
-    ]
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for u in units_data:
-            uid = u['unit_id']
-            events = event_features_map.get(uid, [])
-            if not events:
-                continue
-
-            valid = [e for e in events if e.get('Feature_Status') == 'VALID']
-            if not valid:
-                continue
-
-            times = [float(e['Time_s']) for e in valid]
-            n_clean = sum(
-                1 for e in valid if e['Used_For_Clean_Stats'] == 'True')
-            n_rev = sum(
-                1 for e in valid if e['Used_For_Review_Stats'] == 'True')
-
-            amps_core = [float(e['Core_Amplitude_uV']) for e in valid]
-            amps_clin = [float(e['Clinical_Amplitude_uV']) for e in valid]
-            noises = [float(e['Local_Noise_uV']) for e in valid]
-            snrs = [a/n for a, n in zip(amps_clin, noises) if n > 0]
-
-            durs_core = [float(e['Core_Duration_ms']) for e in valid]
-            durs_clin = [float(e['Clinical_Duration_ms']) for e in valid]
-            areas = [float(e['Clinical_Area_uV_ms']) for e in valid]
-
-            ph_core = [int(e['Core_Phases']) for e in valid]
-            ph_clin = [int(e['Clinical_Phases']) for e in valid]
-            tu_core = [int(e['Core_Turns']) for e in valid]
-            tu_clin = [int(e['Clinical_Turns']) for e in valid]
-
-            r_core = [float(e['Event_R_To_Template_Core'])
-                      for e in valid if e.get('Event_R_To_Template_Core')]
-            r_clin = [float(e['Event_R_To_Template_Clinical'])
-                      for e in valid if e.get('Event_R_To_Template_Clinical')]
-            r_delta = [float(e['R_Delta_FullMinusClin'])
-                       for e in valid if e.get('R_Delta_FullMinusClin')]
-
-            def calc_cv(arr): return np.std(arr) / \
-                (np.mean(arr)+1e-9) if len(arr) > 1 else 0.0
-
-            med_amp = np.median(amps_clin)
-            med_snr = np.median(snrs) if snrs else 0.0
-            amp_cv = calc_cv(amps_clin)
-            dur_cv = calc_cv(durs_clin)
-            late_frac = np.mean(
-                [1 if e['Late_Component_Flag'] == 1 else 0 for e in valid])
-            clipped_frac = np.mean(
-                [1 if e['Boundary_Clipped_Flag'] == 1 else 0 for e in valid])
-            envelope_frac = np.mean(
-                [1 if e['Envelope_Used'] == 1 else 0 for e in valid])
-            poly_frac = np.mean([1 if p >= 5 else 0 for p in ph_clin])
-            turn_frac = np.mean([1 if t >= 4 else 0 for t in tu_clin])
-
-            # Multi-gate recommendation status
-            rec_status, rationale = "Review", "Unknown"
-            gates = []
-
-            if len(valid) < CFG.get('min_family_events', 5):
-                gates.append(f"N_Events<{CFG.get('min_family_events', 5)}")
-            if med_amp < CFG.get('clean_stable_min_amp_uv', 25.0):
-                gates.append(
-                    f"Amp<{CFG.get('clean_stable_min_amp_uv', 25.0)}µV")
-            if med_snr < CFG.get('clean_stable_min_snr', 2.0):
-                gates.append(f"SNR<{CFG.get('clean_stable_min_snr', 2.0)}")
-            if clipped_frac > 0.3:
-                gates.append("BoundaryClipped>30%")
-            if amp_cv > 0.5:
-                gates.append("AmpCV>0.5")
-            if dur_cv > 0.5:
-                gates.append("DurCV>0.5")
-            if late_frac > 0.4:
-                gates.append("LateComponent>40%")
-            if r_clin and np.median(r_clin) < 0.70:
-                gates.append("R_Clin<0.70")
-
-            if not gates:
-                rec_status = "Clean_Stable"
-                rationale = "Passes all gates"
-            elif len(gates) == 1 and "BoundaryClipped" in gates[0]:
-                rec_status = "Review_Stable_Morphology_Uncertain"
-                rationale = gates[0]
-            elif "N_Events" in str(gates) or "Amp<" in str(gates) or "SNR<" in str(gates):
-                rec_status = "Review_LowSNR_Recurrent"
-                rationale = "; ".join(gates)
-            elif late_frac > 0.4 or (clipped_frac > 0.3 and envelope_frac > 0.3):
-                rec_status = "Review_MixedFamily_Suspected"
-                rationale = "Late-component/envelope variability suggests satellite activity"
-            else:
-                rec_status = "Review_Uncertain_Morphology"
-                rationale = "; ".join(gates) if gates else "Multiple concerns"
-
-            snr_status = "Stable" if (
-                snrs and calc_cv(snrs) < 0.3) else "Unknown"
-
-            writer.writerow({
-                'Registry_ID': u['registry_id'], 'Unit_ID': uid, 'Unit_Class': u.get('class', ''),
-                'Level_2_Group': u.get('level_2_group', u['registry_id']),
-                'N_Events': len(events), 'N_Clean': n_clean, 'N_Review': n_rev,
-                'First_Event_Time_s': f"{min(times):.5f}", 'Last_Event_Time_s': f"{max(times):.5f}",
-                'Family_Age_s': f"{(max(times) - min(times)):.2f}",
-                'Median_Local_Noise_uV': f"{np.median(noises):.1f}",
-                'Median_Phase_Deadband_uV': f"{np.median([float(e['Phase_Deadband_uV']) for e in valid]):.1f}",
-
-                'Median_Core_Amplitude_uV': f"{np.median(amps_core):.1f}",
-                'Median_Clinical_Amplitude_uV': f"{med_amp:.1f}",
-                'Median_Amp_To_Noise_Ratio': f"{med_snr:.2f}",
-                'Core_Amplitude_CV': f"{calc_cv(amps_core):.3f}", 'Clinical_Amplitude_CV': f"{amp_cv:.3f}",
-                'SNR_Stability_Status': snr_status,
-
-                'Median_Core_Duration_ms': f"{np.median(durs_core):.1f}", 'Median_Clinical_Duration_ms': f"{np.median(durs_clin):.1f}",
-                'Core_Duration_CV': f"{calc_cv(durs_core):.3f}", 'Clinical_Duration_CV': f"{dur_cv:.3f}",
-
-                'Median_Clinical_Area_uV_ms': f"{np.median(areas):.1f}", 'Clinical_Area_CV': f"{calc_cv(areas):.3f}",
-
-                'Core_Phase_Mode': int(mode(ph_core, keepdims=True)[0][0]), 'Clinical_Phase_Mode': int(mode(ph_clin, keepdims=True)[0][0]),
-                'Clinical_Polyphasic_Fraction': f"{poly_frac:.2f}",
-                'Core_Turn_Mode': int(mode(tu_core, keepdims=True)[0][0]), 'Clinical_Turn_Mode': int(mode(tu_clin, keepdims=True)[0][0]),
-                'Clinical_High_Turn_Fraction': f"{turn_frac:.2f}",
-
-                'Late_Component_Fraction': f"{late_frac:.2f}",
-                'Boundary_Clipped_Fraction': f"{clipped_frac:.2f}",
-                'Envelope_Used_Fraction': f"{envelope_frac:.2f}",
-
-                'Median_R_To_Template_Core': f"{np.median(r_core):.3f}" if r_core else "",
-                'Median_R_To_Template_Clinical': f"{np.median(r_clin):.3f}" if r_clin else "",
-                'Median_R_Delta_FullMinusClin': f"{np.median(r_delta):.3f}" if r_delta else "",
-                'Recommended_Status': rec_status,
-                'Recommendation_Rationale': rationale
-            })
-    return path
 
 
-def write_v20_phase1BM_cross_template_audit(output_dir, master_event_table, units_data, filt_roi, fs, CFG):
-    """V2.0 Phase 1B-M: Cross-template audit with assignment confidence and margin analysis."""
-    path = os.path.join(output_dir, 'V2_0_Phase1BM_Cross_Template_Audit.csv')
-
-    # Target all stable or PC templates
-    target_templates = {u['registry_id']: u for u in units_data if 'Stable' in u.get(
-        'class', '') or u.get('class') in ['Pathological Candidate']}
-    if not target_templates:
-        return path
-
-    qemg = qEMG_Feature_Extractor_V1BM(fs)
-
-    # Pre-calculate clinical bounds for ALL templates
-    temp_clin_bounds = {}
-    for t_name, u in target_templates.items():
-        _, _, _, t_clin_on, t_clin_off = qemg.extract_event_features(
-            u['template'], u.get('noise_level_uv', 15.0))
-        temp_clin_bounds[t_name] = (t_clin_on, t_clin_off)
-
-    fieldnames = [
-        'Event_ID', 'Time_s', 'Local_Noise_uV', 'Assigned_Label', 'Unit_Class', 'Source',
-        'Best_Template', 'Best_Template_Class', 'Best_R_Clinical', 'Best_R_Core',
-        'Second_Best_Template', 'Second_Best_R_Clinical', 'Clinical_Margin', 'Core_Margin',
-        'Assignment_Confidence_Class', 'Template_Class_Authority'
-    ]
-    for t in sorted(target_templates.keys()):
-        fieldnames.extend([f"R_Full_to_{t}", f"R_Clin_to_{t}"])
-
-    w_pre = int(CFG['prov_pre_ms'] * fs / 1000.0)
-    w_post = int(CFG['prov_post_ms'] * fs / 1000.0)
-
-    # Event local noise lookup
-    event_noise_map = {}
-    for r in master_event_table:
-        uid = r.get('unit_id')
-        u = next((x for x in units_data if x['unit_id'] == uid), None)
-        event_noise_map[r['event_id']] = u.get(
-            'noise_level_uv', 15.0) if u else 15.0
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for r in master_event_table:
-            p = r['roi_sample_idx']
-            if p - w_pre < 0 or p + w_post >= len(filt_roi):
-                continue
-
-            snip = filt_roi[p - w_pre:p + w_post]
-            ns = event_noise_map.get(r['event_id'], 15.0)
-            _, _, _, clin_on, clin_off = qemg.extract_event_features(snip, ns)
-
-            assigned_u = next(
-                (x for x in units_data if x['unit_id'] == r.get('unit_id')), None)
-            row = {
-                'Event_ID': r['event_id'], 'Time_s': f"{float(r.get('time_s', 0.0)):.5f}", 'Local_Noise_uV': f"{ns:.1f}",
-                'Assigned_Label': r.get('level_1_label', ''), 'Unit_Class': assigned_u.get('class', '') if assigned_u else '',
-                'Source': r.get('source', '')
-            }
-
-            results = []
-            for t_name, u_dict in target_templates.items():
-                temp = u_dict['template']
-                t_clin_on, t_clin_off = temp_clin_bounds[t_name]
-
-                if len(snip) == len(temp):
-                    r_full = safe_corrcoef(snip, temp)
-                    r_clin = calc_union_r(
-                        snip, temp, clin_on, clin_off, t_clin_on, t_clin_off)
-                    # Placeholder, should use core bounds
-                    r_core = calc_union_r(
-                        snip, temp, clin_on, clin_off, t_clin_on, t_clin_off)
-                    if not np.isfinite(r_clin):
-                        r_clin = 0.0
-                    if not np.isfinite(r_core):
-                        r_core = 0.0
-                    row[f"R_Full_to_{t_name}"] = f"{r_full:.3f}"
-                    row[f"R_Clin_to_{t_name}"] = f"{r_clin:.3f}"
-                    results.append((t_name, r_clin, r_core, u_dict))
-
-            results.sort(key=lambda x: x[1], reverse=True)
-            if len(results) >= 1:
-                row['Best_Template'] = results[0][0]
-                row['Best_Template_Class'] = results[0][3].get('class', '')
-                row['Best_R_Clinical'] = f"{results[0][1]:.3f}"
-                row['Best_R_Core'] = f"{results[0][2]:.3f}"
-            if len(results) >= 2:
-                clin_margin = results[0][1] - results[1][1]
-                core_margin = results[0][2] - results[1][2]
-                row['Second_Best_Template'] = results[1][0]
-                row['Second_Best_R_Clinical'] = f"{results[1][1]:.3f}"
-                row['Clinical_Margin'] = f"{clin_margin:.3f}"
-                row['Core_Margin'] = f"{core_margin:.3f}"
-
-                if results[0][1] < 0.68:
-                    conf_class = "No_Good_Match(<0.68)"
-                elif clin_margin >= 0.15:
-                    conf_class = "Clear_Assignment"
-                elif 0.05 <= clin_margin < 0.15:
-                    conf_class = "Ambiguous_Morphology"
-                else:
-                    conf_class = "Highly_Ambiguous_Mixed_Family"
-                row['Assignment_Confidence_Class'] = conf_class
-
-                best_is_stable = 'Stable' in results[0][3].get('class', '')
-                second_is_stable = 'Stable' in results[1][3].get('class', '')
-                if best_is_stable and not second_is_stable:
-                    row['Template_Class_Authority'] = "Best_Stable_Dominant"
-                elif best_is_stable and second_is_stable:
-                    row['Template_Class_Authority'] = "Both_Stable_Ambiguous"
-                else:
-                    row['Template_Class_Authority'] = "Best_NonStable"
-
-            writer.writerow(row)
-    return path
 
 # =============================================================================
 # V2.0 HIGH-FIDELITY DATA LAYER WRITERS (PHASE 1 & PHASE 4)
 # =============================================================================
 
 
-def write_v20_event_qemg_features_csv(output_dir, master_event_table, units_data, engine, filt_roi, fs, roi_start):
-    """Phase 1 Target: Individual event-level verified qEMG metrics dictionary."""
-    path = os.path.join(output_dir, 'V2_0_Event_qEMG_Features.csv')
-    fieldnames = [
-        'Event_ID', 'Time_s', 'Level_1_Label', 'Level_2_Group', 'Presentation_Label', 'Source',
-        'Amplitude_uV', 'Active_Duration_ms', 'Clinical_Duration_ms', 'Phases', 'Turns', 'Area_uV_ms',
-        'SNR', 'Peak_Polarity', 'Morphology_Tag', 'Salience_Flags', 'Used_For_Clean_Stats', 'Used_For_Review_Stats'
-    ]
-    unit_lookup = {u['unit_id']: u for u in units_data}
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in master_event_table:
-            uid = r['unit_id']
-            u = unit_lookup.get(uid)
-            p = r['roi_sample_idx']
-
-            w_pre = int(CFG['prov_pre_ms'] * fs / 1000.0)
-            w_post = int(CFG['prov_post_ms'] * fs / 1000.0)
-            if p - w_pre >= 0 and p + w_post < len(filt_roi):
-                snip = filt_roi[p - w_pre:p + w_post]
-                ns = u.get('noise_level_uv', 15.0) if u else 15.0
-                feats = engine._calc_qemg_features(snip, ns)
-                amp, phases, turns, area, pol = feats['amp_uv'], feats[
-                    'phases'], feats['turns'], feats['area_uv_ms'], feats['polarity']
-            else:
-                amp = u['template_metrics']['amp_uv'] if u else 0.0
-                phases = u['template_metrics']['phases'] if u else 1
-                turns = u['template_metrics']['turns'] if u else 0
-                area, pol = 0.0, 1
-
-            active_dur = u['template_metrics']['dur_ms'] if u else (
-                CFG['prov_pre_ms'] + CFG['prov_post_ms'])
-            clin_dur = (CFG['prov_pre_ms'] + CFG['prov_post_ms'])
-            snr = u.get('snr_ratio', np.nan) if u else np.nan
-            morph_tag = u.get('morphology_tag', 'Simple') if u else 'Simple'
-
-            salience_flags = []
-            if phases >= 5:
-                salience_flags.append('Polyphasic')
-            if turns >= 4:
-                salience_flags.append('Serrated')
-            if amp >= 1000.0:
-                salience_flags.append('HighAmp')
-
-            writer.writerow({
-                'Event_ID': r['event_id'], 'Time_s': f"{r['time_s']:.5f}", 'Level_1_Label': r['level_1_label'],
-                'Level_2_Group': r['level_2_group'], 'Presentation_Label': r['display_label'], 'Source': r['source'],
-                'Amplitude_uV': f"{amp:.1f}", 'Active_Duration_ms': f"{active_dur:.1f}", 'Clinical_Duration_ms': f"{clin_dur:.1f}",
-                'Phases': phases, 'Turns': turns, 'Area_uV_ms': f"{area:.2f}", 'SNR': '' if not np.isfinite(snr) else f"{snr:.2f}",
-                'Peak_Polarity': pol, 'Morphology_Tag': morph_tag, 'Salience_Flags': '+'.join(salience_flags) if salience_flags else 'Normal',
-                'Used_For_Clean_Stats': str(r['used_for_clean_stats']).upper(), 'Used_For_Review_Stats': str(r['used_for_review_stats']).upper()
-            })
-    return path
 
 
-def write_v20_family_qemg_features_csv(output_dir, units_data, engine):
-    """Phase 1 Target: Population/Family-level aggregated median metrics."""
-    path = os.path.join(output_dir, 'V2_0_Family_qEMG_Features.csv')
-    fieldnames = [
-        'Family_Label', 'Level_2_Group', 'N_Events', 'Median_Amplitude_uV', 'Median_Active_Duration_ms',
-        'Median_Clinical_Duration_ms', 'Median_Phases', 'Median_Turns', 'Median_Area_uV_ms',
-        'Amplitude_CV', 'Duration_CV', 'Polyphasic_Fraction', 'High_Amp_Fraction', 'Clinical_Salience_Score', 'Display_Class'
-    ]
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for u in units_data:
-            m = u['template_metrics']
-            st = u['stats']
-
-            amps, phases_list = [], []
-            for snip in u.get('event_snips', []):
-                feats = engine._calc_qemg_features(
-                    snip, u.get('noise_level_uv', 15.0))
-                amps.append(feats['amp_uv'])
-                phases_list.append(feats['phases'])
-
-            poly_frac = np.mean(
-                [1 if p >= 5 else 0 for p in phases_list]) if phases_list else 0.0
-            high_amp_frac = np.mean(
-                [1 if a >= 1000.0 else 0 for a in amps]) if amps else 0.0
-            amp_cv = np.std(amps) / (np.mean(amps) + 1e-9) if amps else 0.0
-
-            salience_score = int(m['phases'] >= 5) + int(m['turns'] >= 4) + \
-                int(m['amp_uv'] >= 1000.0) + int(m['dur_ms'] >= 8.0)
-
-            writer.writerow({
-                'Family_Label': u['registry_id'], 'Level_2_Group': u.get('level_2_group', u['registry_id']),
-                'N_Events': u['n_events'], 'Median_Amplitude_uV': f"{m['amp_uv']:.1f}", 'Median_Active_Duration_ms': f"{m['dur_ms']:.1f}",
-                'Median_Clinical_Duration_ms': f"{(CFG['prov_pre_ms'] + CFG['prov_post_ms']):.1f}", 'Median_Phases': m['phases'], 'Median_Turns': m['turns'],
-                'Median_Area_uV_ms': f"{np.sum(np.abs(u['template'])) * (1000.0 / engine.fs):.2f}", 'Amplitude_CV': f"{amp_cv:.3f}",
-                'Duration_CV': f"{st.get('cv_pct', 0.0)/100.0:.3f}" if np.isfinite(st.get('cv_pct', 0.0)) else '0.000',
-                'Polyphasic_Fraction': f"{poly_frac:.2f}", 'High_Amp_Fraction': f"{high_amp_frac:.2f}", 'Clinical_Salience_Score': salience_score,
-                'Display_Class': u.get('display_class', 'Clinically Salient')
-            })
-    return path
 
 
-def write_v20_per_second_firing_table_csv(output_dir, master_event_table, roi_start, roi_end):
-    """Phase 4 Target: High-resolution second-by-second frequency analytics table."""
-    path = os.path.join(output_dir, 'V2_0_PerSecond_Firing_Table.csv')
-    fieldnames = [
-        'Bin_Start', 'Bin_End', 'Clinical_Label', 'Clean_Count', 'Review_Count', 'Display_Count',
-        'Clean_Rate_Hz', 'Review_Inclusive_Rate_Hz', 'Mean_ISI_ms', 'Median_ISI_ms', 'ISI_CV'
-    ]
-    start_sec = int(math.floor(roi_start))
-    end_sec = int(math.ceil(roi_end))
-    unique_labels = sorted(list(
-        {r['display_label'] for r in master_event_table if r['display_label'] != 'R?'}), key=_natural_registry_sort_key)
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for b_start in range(start_sec, end_sec):
-            b_end = b_start + 1.0
-            bin_rows = [r for r in master_event_table if b_start <=
-                        r['time_s'] < b_end and not r.get('is_plot_suppressed', False)]
-
-            for label in unique_labels:
-                lbl_rows = [r for r in bin_rows if r['display_label'] == label]
-                if not lbl_rows:
-                    continue
-
-                clean_count = sum(
-                    1 for r in lbl_rows if r['used_for_clean_stats'])
-                review_count = sum(
-                    1 for r in lbl_rows if r['source'] == 'peeled_review')
-                display_count = len(lbl_rows)
-
-                times = sorted([r['time_s'] for r in lbl_rows])
-                if len(times) >= 2:
-                    isis = np.diff(times) * 1000.0
-                    mean_isi, med_isi = np.mean(isis), np.median(isis)
-                    isi_cv = np.std(isis) / (mean_isi + 1e-9)
-                else:
-                    mean_isi, med_isi, isi_cv = np.nan, np.nan, np.nan
-
-                writer.writerow({
-                    'Bin_Start': f"{b_start:.1f}", 'Bin_End': f"{b_end:.1f}", 'Clinical_Label': label,
-                    'Clean_Count': clean_count, 'Review_Count': review_count, 'Display_Count': display_count,
-                    'Clean_Rate_Hz': f"{clean_count / 1.0:.1f}", 'Review_Inclusive_Rate_Hz': f"{(clean_count + review_count) / 1.0:.1f}",
-                    'Mean_ISI_ms': '' if not np.isfinite(mean_isi) else f"{mean_isi:.1f}", 'Median_ISI_ms': '' if not np.isfinite(med_isi) else f"{med_isi:.1f}",
-                    'ISI_CV': '' if not np.isfinite(isi_cv) else f"{isi_cv:.3f}"
-                })
-    return path
 
 
-def write_v20_instantaneous_firing_table_csv(output_dir, master_event_table):
-    """Phase 4 Target: Millisecond-accurate localized instantaneous firing arrays[cite: 186]."""
-    path = os.path.join(output_dir, 'V2_0_Instantaneous_Firing_Table.csv')
-    fieldnames = ['Unit_Label', 'Current_Event_Time_s',
-                  'Previous_Event_Time_s', 'ISI_ms', 'IFR_Hz']
-    unique_labels = sorted(list(
-        {r['display_label'] for r in master_event_table if r['display_label'] != 'R?'}), key=_natural_registry_sort_key)
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for label in unique_labels:
-            lbl_rows = sorted([r for r in master_event_table if r['display_label'] == label and not r.get(
-                'is_plot_suppressed', False)], key=lambda x: x['time_s'])
-            for idx in range(1, len(lbl_rows)):
-                curr_t = lbl_rows[idx]['time_s']
-                prev_t = lbl_rows[idx-1]['time_s']
-                isi_ms = (curr_t - prev_t) * 1000.0
-                ifr_hz = 1000.0 / isi_ms if isi_ms > 0 else 0.0
-
-                writer.writerow({
-                    'Unit_Label': label, 'Current_Event_Time_s': f"{curr_t:.5f}",
-                    'Previous_Event_Time_s': f"{prev_t:.5f}", 'ISI_ms': f"{isi_ms:.1f}", 'IFR_Hz': f"{ifr_hz:.1f}"
-                })
-    return path
 
 # =============================================================================
 # V2.0-RC3 EVENT IDENTITY REVIEW LAYER
@@ -4188,367 +3098,42 @@ def _safe_str(x):
     return "" if x is None else str(x).strip()
 
 
-def _first_present(row, keys, default=""):
-    for k in keys:
-        if k in row and str(row.get(k, "")).strip() != "":
-            return row.get(k)
-    return default
 
 
-def _load_cross_template_audit_by_event_id(cross_audit_path):
-    """    
-    Loads the cross-template audit produced by write_v20_phase1BM_cross_template_audit().
-
-    Robust to different column names because your audit writer changed across versions.    
-    """
-    if not cross_audit_path or not os.path.exists(cross_audit_path):
-        return {}
-
-    out = {}
-    with open(cross_audit_path, "r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            event_id = _safe_str(_first_present(row, [
-                "Event_ID", "event_id", "Extracted_Event_ID", "Master_Event_ID"
-            ]))
-            if not event_id:
-                continue
-
-            assigned = _safe_str(_first_present(row, [
-                "Assigned_Label", "Event_Assigned_Label", "Level_1_Label", "level_1_label"
-            ]))
-
-            best = _safe_str(_first_present(row, [
-                "Best_Template", "Best_Template_Label", "Best_Label",
-                "Best_Match_Label", "Best_Registry_ID", "BestTemplate"
-            ]))
-
-            second = _safe_str(_first_present(row, [
-                "Second_Template", "Second_Template_Label", "Second_Label",
-                "Second_Best_Label", "Second_Registry_ID"
-            ]))
-
-            best_r = safe_float(_first_present(row, [
-                "Best_R", "Best_Clinical_R", "R_Clinical_BestLag",
-                "Best_R_Clinical", "Best_R_Core", "R_Core_BestLag"
-            ], np.nan))
-
-            second_r = safe_float(_first_present(row, [
-                "Second_R", "Second_Clinical_R", "Second_Best_R",
-                "Second_R_Clinical", "Second_R_Core"
-            ], np.nan))
-
-            margin = safe_float(_first_present(row, [
-                "Clinical_Margin", "Best_Second_Margin", "Margin", "R_Margin"
-            ], np.nan))
-
-            if not np.isfinite(margin) and np.isfinite(best_r) and np.isfinite(second_r):
-                margin = best_r - second_r
-
-            out[event_id] = {
-                "assigned": assigned,
-                "best": best,
-                "second": second,
-                "best_r": best_r,
-                "second_r": second_r,
-                "margin": margin,
-                "raw_row": row,
-            }
-
-    return out
 
 
-def _family_for_registry_label(label):
-    """Return the signal-derived registry label unchanged.
-
-    Family consolidation is performed only by compute_seed_centred_families()
-    using waveform similarity, morphology, timing and co-occurrence evidence.
-    """
-    return _safe_str(label)
 
 
-def _make_review_presentation_label(level1, audit_row):
-    """    
-    Creates a non-destructive review label.
-
-    Review labels are derived from cross-template evidence and score margins.
-    """
-    level1 = _safe_str(level1)
-    if not audit_row:
-        return level1, "NO_CROSS_TEMPLATE_AUDIT"
-
-    best = _safe_str(audit_row.get("best"))
-    second = _safe_str(audit_row.get("second"))
-    best_r = safe_float(audit_row.get("best_r"))
-    margin = safe_float(audit_row.get("margin"))
-
-    best_r_min = CFG.get("identity_review_best_r_min", 0.90)
-    margin_min = CFG.get("identity_review_margin_min", 0.08)
-    ambiguous_margin = CFG.get("identity_review_ambiguous_margin_max", 0.05)
-
-    if not best or not np.isfinite(best_r):
-        return level1, "NO_VALID_BEST_TEMPLATE"
-
-    level1_family = _family_for_registry_label(level1)
-    best_family = _family_for_registry_label(best)
-
-    # Strong mismatch: best template is convincing and meaningfully separated.
-    if best != level1 and best_r >= best_r_min and np.isfinite(margin) and margin >= margin_min:
-        if best_family != best:
-            return f"{best_family}-review", f"BEST_TEMPLATE_REVIEW:{best}|r={best_r:.3f}|margin={margin:.3f}"
-        return f"{best}-review", f"BEST_TEMPLATE_REVIEW:{best}|r={best_r:.3f}|margin={margin:.3f}"
-
-    # Ambiguous: close templates, do not force a clean family.
-    if np.isfinite(margin) and margin <= ambiguous_margin:
-        if level1_family != level1:
-            return f"{level1_family}-review", f"AMBIGUOUS_WITH:{second}|best={best}|margin={margin:.3f}"
-        return f"{level1}-review", f"AMBIGUOUS_WITH:{second}|best={best}|margin={margin:.3f}"
-
-    # Clean-ish event that belongs to a review family.
-    if level1_family != level1:
-        return level1_family, f"FAMILY_PRESENTATION_CORE:{level1}"
-
-    return level1, "UNCHANGED"
 
 
-def apply_v20_rc3_identity_review_overlay(master_event_table, cross_audit_path):
-    """    
-    Non-destructive identity review overlay.
-
-    Adds:    
-    - original_level_1_label    
-    - presentation_label    
-    - identity_review_reason    
-    - identity_review_state
-
-    Does NOT overwrite level_1_label.    
-    """
-    cross = _load_cross_template_audit_by_event_id(cross_audit_path)
-
-    updated = []
-    for row in master_event_table:
-        r = dict(row)
-        e_id = _safe_str(r.get("event_id"))
-        level1 = _safe_str(r.get("level_1_label", r.get("display_label", "")))
-
-        r["original_level_1_label"] = level1
-
-        audit_row = cross.get(e_id)
-        presentation_label, reason = _make_review_presentation_label(
-            level1, audit_row)
-
-        r["presentation_label"] = presentation_label
-        r["identity_review_reason"] = reason
-
-        if "review" in presentation_label.lower():
-            r["identity_review_state"] = "REVIEW"
-        elif presentation_label != level1:
-            r["identity_review_state"] = "FAMILY_PRESENTATION"
-        else:
-            r["identity_review_state"] = "UNCHANGED"
-
-        # Keep existing plotting compatible.
-        # Only replace display_label if enabled.
-        if CFG.get("identity_review_apply_to_presentation", True):
-            r["display_label"] = presentation_label
-
-        updated.append(r)
-
-    return updated
 
 # =============================================================================
 # V2.0-RC3B PRESENTATION CLEANUP HELPERS
 # =============================================================================
 
 
-def _rc3b_base_label(label):
-    """    
-    Convert noisy RC3 presentation labels back to clean base labels.    
-    Examples: F1-review -> F1, HS6-review -> HS6, F1* -> F1, F1† -> F1    
-    """
-    if label is None:
-        return ""
-    if isinstance(label, float) and np.isnan(label):
-        return ""
-    s = str(label).strip()
-    if not s:
-        return ""
-    s = re.sub(r'[-_ ]review$', '', s, flags=re.IGNORECASE)
-    s = s.replace('*', '').replace('?', '').replace('†', '').strip()
-    return s
 
 
-def _rc3b_get_label_prefix(label):
-    """Extract alphabetic prefix from label. HS6 -> HS, F1 -> F, PC4 -> PC"""
-    base = _rc3b_base_label(label)
-    m = re.match(r'^([A-Za-z]+)', base)
-    return m.group(1).upper() if m else ""
 
 
-def _rc3b_get_numeric_label_prefix(label):
-    """More specific prefix preserving family number. HS6 -> HS6, F1 -> F1"""
-    base = _rc3b_base_label(label)
-    m = re.match(r'^([A-Za-z]+\\d+)', base)
-    return m.group(1).upper() if m else base.upper()
 
 
-def _rc3bsafe_float(row, possible_cols, default=np.nan):
-    """Pull first available numeric value from a row."""
-    for c in possible_cols:
-        if c in row and str(row.get(c, "")).strip() != "":
-            try:
-                val = float(row[c])
-                if not np.isnan(val):
-                    return val
-            except Exception:
-                pass
-    return default
 
 
-def _rc3b_is_high_amp_event(row, cfg):
-    amp = _rc3bsafe_float(
-        row,
-        [
-            'Event_Amplitude_uV', 'Amplitude_uV', 'amp_uv', 'Amplitude', 'Median_Amplitude_uV',
-        ],
-        default=np.nan,
-    )
-    if np.isnan(amp):
-        return False
-    return amp >= float(cfg.get('rc3b_high_amp_review_min_uv', 500.0))
 
 
-def _rc3b_is_salient_review_event(row, cfg):
-    """Determines whether PC/MS/LSR candidate deserves to be shown in doctor-facing plot."""
-    amp = _rc3bsafe_float(
-        row,
-        ['Event_Amplitude_uV', 'Amplitude_uV', 'amp_uv',
-            'Amplitude', 'Median_Amplitude_uV'],
-        default=np.nan,
-    )
-    if np.isnan(amp):
-        return False
-    return amp >= float(cfg.get('rc3b_salient_amp_min_uv', 80.0))
 
 
-def _rc3b_has_review_state(row):
-    """Checks if the event has a review/ambiguous flag in metadata."""
-    review_cols = [
-        'Identity_Review_State', 'Review_State', 'Recommended_Status', 'Family_Status', 'Presentation_Status',
-    ]
-    for c in review_cols:
-        if c in row:
-            s = str(row[c]).lower()
-            if any(k in s for k in ['review', 'ambiguous', 'uncertain', 'mixed']):
-                return True
-    for c in ['Presentation_Label', 'Display_Label', 'Plot_Label', 'Level_1_Label', 'Family_Label']:
-        if c in row:
-            s = str(row[c]).lower()
-            if 'review' in s:
-                return True
-    return False
 
 
-def _rc3b_is_ambiguous_event(row):
-    """Stronger uncertainty flag. Use '?' only for real ambiguity."""
-    reason_cols = ['Identity_Review_Reason', 'Review_Reason',
-                   'Ambiguity_Reason', 'Decision_Reason']
-    state_cols = ['Identity_Review_State', 'Review_State',
-                  'Recommended_Status', 'Family_Status']
-    text = ""
-    for c in state_cols + reason_cols:
-        if c in row:
-            text += " " + str(row[c]).lower()
-    ambiguity_keywords = ['ambiguous', 'mixed', 'low margin', 'margin',
-                          'tie', 'conflict', 'multiple templates', 'template conflict']
-    return any(k in text for k in ambiguity_keywords)
 
 
-def _rc3b_extract_raw_label(row):
-    candidates = [
-        row.get('Presentation_Label'),
-        row.get('Display_Label'),
-        row.get('Plot_Label'),
-        row.get('Level_1_Label'),
-        row.get('Family_Label'),
-        row.get('Label'),
-    ]
-    return next((x for x in candidates if x is not None and str(x) != 'nan'), '')
 
 
-def _rc3b_should_hide_in_clinical(row, cfg):
-    """Decide whether to hide event in doctor-facing Mode E / clean timeline."""
-    raw_label = _rc3b_extract_raw_label(row)
-    base = _rc3b_base_label(raw_label)
-    prefix = _rc3b_get_label_prefix(base)
-    specific = _rc3b_get_numeric_label_prefix(base)
-    debug_prefixes = tuple(
-        cfg.get('rc3b_debug_label_prefixes', ('R', 'U', 'LSR')))
-    conditional_prefixes = tuple(
-        cfg.get('rc3b_conditional_review_prefixes', ('PC', 'MS')))
-    clinical_specific = tuple(cfg.get('rc3b_clinical_timeline_prefixes', ()))
-    if prefix in debug_prefixes:
-        return not _rc3b_is_high_amp_event(row, cfg)
-    if prefix in conditional_prefixes:
-        if specific in clinical_specific:
-            return False
-        return not _rc3b_is_salient_review_event(row, cfg)
-    return False
 
 
-def _rc3b_make_plot_label(row, cfg, clinical_mode=True):
-    """
-    Create clean label for plotting.
-    Do NOT show "F1-review". Show "F1", "F1*", or "F1?".
-    """
-    raw_label = _rc3b_extract_raw_label(row)
-    base = _rc3b_base_label(raw_label)
-    if not base:
-        return ""
-    if clinical_mode and _rc3b_should_hide_in_clinical(row, cfg):
-        return ""
-    suffix = ""
-    if cfg.get('rc3b_use_compact_review_symbols', True):
-        if _rc3b_is_high_amp_event(row, cfg):
-            suffix = str(cfg.get('rc3b_high_amp_suffix', '†'))
-        elif _rc3b_is_ambiguous_event(row):
-            suffix = str(cfg.get('rc3b_ambiguous_suffix', '?'))
-        elif _rc3b_has_review_state(row):
-            suffix = str(cfg.get('rc3b_review_suffix', '*'))
-    return f"{base}{suffix}"
 
 
-def apply_rc3b_presentation_cleanup(event_table, cfg, clinical_mode=True):
-    """    
-    Adds display-only columns. Does not overwrite provenance columns.    
-    """
-    if event_table is None or len(event_table) == 0:
-        return event_table
-
-    if isinstance(event_table, pd.DataFrame):
-        df = event_table.copy()
-    elif isinstance(event_table, list):
-        df = pd.DataFrame(event_table)
-    else:
-        return event_table
-
-    df['RC3B_Base_Label'] = df.apply(
-        lambda row: _rc3b_base_label(
-            row.get('Presentation_Label', row.get('Display_Label', row.get('Plot_Label', row.get(
-                'Level_1_Label', row.get('Family_Label', row.get('Label', ''))))))
-        ),
-        axis=1,
-    )
-    df['RC3B_Clinical_Hidden'] = df.apply(
-        lambda row: _rc3b_should_hide_in_clinical(row, cfg), axis=1)
-    df['RC3B_Plot_Label'] = df.apply(lambda row: _rc3b_make_plot_label(
-        row, cfg, clinical_mode=clinical_mode), axis=1)
-    df['RC3B_Debug_Label'] = df.apply(
-        lambda row: _rc3b_make_plot_label(row, cfg, clinical_mode=False), axis=1)
-
-    if isinstance(event_table, list):
-        return df.to_dict('records')
-    return df
 
 
 # =============================================================================
@@ -4564,9 +3149,6 @@ def _v21_clean_unit_label(label):
     return s
 
 
-def _v21_label_prefix(label):
-    m = re.match(r'^([A-Za-z]+)', _v21_clean_unit_label(label))
-    return m.group(1).upper() if m else ''
 
 
 def _v21_level1_label(row):
@@ -4666,40 +3248,8 @@ def _v21_assignment_confidence(row, units_data=None):
     return 0.0
 
 
-def _v21_peak_abs_uv(row, filt_roi=None):
-    # First use explicit amplitudes if the row has them.
-    for key in ('Event_Amplitude_uV', 'Clinical_Amplitude_uV', 'Amplitude_uV', 'fitted_amp_uv'):
-        val = safe_float(row.get(key))
-        if np.isfinite(val):
-            return abs(val)
-    if filt_roi is not None:
-        idx = row.get('roi_sample_idx', row.get('ROI_Sample_Idx', None))
-        try:
-            idx = int(idx)
-            if 0 <= idx < len(filt_roi):
-                return abs(float(filt_roi[idx]))
-        except Exception:
-            pass
-    return np.nan
 
 
-def _v21_high_amp_override(row, filt_roi=None, cfg=None):
-    cfg = cfg or CFG
-    if cfg.get('v22_enable', False) and as_bool(row.get('v22_high_amp_review', False)):
-        return True
-    amp = _v21_peak_abs_uv(row, filt_roi=filt_roi)
-    abs_thr = cfg.get('v22_har_amp_absolute_uv', cfg.get('v21_high_amp_override_uv', 500.0)) if cfg.get(
-        'v22_enable', False) else cfg.get('v21_high_amp_override_uv', 500.0)
-    noise_mult = cfg.get('v22_har_amp_noise_mult', cfg.get('v21_high_amp_override_noise_mult', 10.0)) if cfg.get(
-        'v22_enable', False) else cfg.get('v21_high_amp_override_noise_mult', 10.0)
-    if np.isfinite(amp) and amp >= float(abs_thr):
-        return True
-    # Optional local noise-based override when available.
-    noise = safe_float(
-        row.get('Local_Noise_uV', row.get('local_noise_uv', np.nan)))
-    if np.isfinite(amp) and np.isfinite(noise) and noise > 0:
-        return amp >= float(noise_mult) * noise
-    return False
 
 
 # =============================================================================
@@ -4729,26 +3279,6 @@ def _v22h_label_prefix(label):
     return m.group(1) if m else ''
 
 
-def _v22h_unit_for_row(row, units_data=None):
-    """Best-effort lookup of the unit object behind an event row."""
-    if not units_data:
-        return None
-    uid = row.get('unit_id', row.get('Unit_ID', None))
-    try:
-        if uid is not None and str(uid).strip() != '':
-            uid_i = int(float(uid))
-            for u in units_data:
-                if int(u.get('unit_id', 10**9)) == uid_i:
-                    return u
-    except Exception:
-        pass
-
-    lab = _v22h_best_label(row)
-    lab = _v22h_clean_label(lab)
-    for u in units_data:
-        if _v22h_clean_label(u.get('registry_id', '')) == lab:
-            return u
-    return None
 
 
 def _v22h_best_label(row):
@@ -4779,24 +3309,6 @@ def _v22h_best_label(row):
     return fallback
 
 
-def _v22h_template_amp_uv(row, units_data=None):
-    """Template/family amplitude fallback, never the primary event gate when raw signal exists."""
-    u = _v22h_unit_for_row(row, units_data)
-    if u is None:
-        return np.nan
-    tm = u.get('template_metrics', {}) or {}
-    amp = safe_float(tm.get('amp_uv', np.nan))
-    if np.isfinite(amp) and amp > 0:
-        return float(abs(amp))
-    temp = u.get('template', None)
-    if temp is not None:
-        try:
-            arr = np.asarray(temp, dtype=float)
-            if arr.size:
-                return float(np.nanmax(arr) - np.nanmin(arr))
-        except Exception:
-            pass
-    return np.nan
 
 
 def _v22l_precompute_modee_decisions_inplace(master_event_table, units_data=None, filt_roi=None, fs=None, cfg=None):
@@ -4831,71 +3343,10 @@ def _v22l_precompute_modee_decisions_inplace(master_event_table, units_data=None
     return master_event_table
 
 
-def _v21_visible_in_clinical(row, units_data=None, filt_roi=None, cfg=None):
-    cfg = cfg or CFG
-
-    if cfg.get("v22_enable", False) and 'v22_visible_in_clinical' in globals() and v22_visible_in_clinical is not None:
-        v22_visible = v22_visible_in_clinical(row)
-        if v22_visible is not None:
-            return bool(v22_visible)
-    if cfg.get('v22_enable', False) and 'v22_clinical_visibility' in row:
-        # V2.2 governance owns the final clinical visibility decision.
-        return as_bool(row.get('v22_clinical_visibility', False))
-    if as_bool(row.get('is_plot_suppressed', False)) and not cfg.get('timeline_include_suppressed', False):
-        # High-amplitude suppressed events still deserve a review marker.
-        return _v21_high_amp_override(row, filt_roi=filt_roi, cfg=cfg)
-    if _v21_high_amp_override(row, filt_roi=filt_roi, cfg=cfg):
-        return True
-    label = _v21_display_label_for_row(row, cfg)
-    if not label:
-        return False
-    prefix = _v21_label_prefix(label)
-    level1_prefix = _v21_label_prefix(_v21_level1_label(row))
-    # If MS is mapped to F1/F2, it can be shown through the cumulative group row.
-    if level1_prefix == 'MS' and cfg.get('v21_show_ms_if_grouped_only', True):
-        if label == _v21_level1_label(row):
-            return False
-    # Hide debug/candidate classes unless they have enough assignment confidence.
-    if prefix in set(cfg.get('v21_hide_prefixes_clinical', ('R', 'U', 'LSR', 'PC'))):
-        return False
-    conf = _v21_assignment_confidence(row, units_data=units_data)
-    return conf >= float(cfg.get('v21_min_visible_confidence', 0.65))
 
 
-def _v21_filter_clinical_rows(rows, units_data=None, filt_roi=None, cfg=None):
-    cfg = cfg or CFG
-    out = []
-    for r in rows or []:
-        if _v21_visible_in_clinical(r, units_data=units_data, filt_roi=filt_roi, cfg=cfg):
-            rr = dict(r)
-            if cfg.get('v22_enable', False) and _safe_str(rr.get('v22_display_class')) == 'Review':
-                rr['v21_display_label'] = 'Review'
-                rr['v21_high_amp_review'] = True
-                rr['v22_high_amp_review'] = True
-            elif _v21_high_amp_override(rr, filt_roi=filt_roi, cfg=cfg) and _v21_assignment_confidence(rr, units_data) < cfg.get('v21_min_visible_confidence', 0.65):
-                rr['v21_display_label'] = cfg.get('v22_har_label', cfg.get('v21_high_amp_review_label', 'HighAmpReview')) if cfg.get(
-                    'v22_enable', False) else cfg.get('v21_high_amp_review_label', 'HighAmpReview')
-                rr['v21_high_amp_review'] = True
-            else:
-                rr['v21_display_label'] = _v21_display_label_for_row(rr, cfg)
-                rr['v21_high_amp_review'] = False
-            rr['v21_assignment_confidence'] = _v21_assignment_confidence(
-                rr, units_data=units_data)
-            out.append(rr)
-    return out
 
 
-def _v21_census_text_from_rows(rows):
-    if not rows:
-        return 'No moderate-confidence visible events'
-    counts = {}
-    for r in rows:
-        lab = _safe_str(r.get('v21_display_label')
-                        or _v21_display_label_for_row(r))
-        if not lab:
-            continue
-        counts[lab] = counts.get(lab, 0) + 1
-    return ' | '.join(f'{k}: {v}' for k, v in sorted(counts.items(), key=lambda x: _natural_registry_sort_key(x[0]))) or 'No moderate-confidence visible events'
 
 
 def _v21_color_for_display_label(label, cmap=None):
@@ -4956,225 +3407,34 @@ def _v21_best_lag_r(x, y, max_lag_samp):
     return best_r, best_tau
 
 
-def _v21_template_phase_turn_counts(segment, deadband_uv, turn_threshold_uv):
-    segment = np.asarray(segment, dtype=float)
-    phases = 1
-    state = 0
-    for val in segment:
-        if val > deadband_uv and state != 1:
-            if state == -1:
-                phases += 1
-            state = 1
-        elif val < -deadband_uv and state != -1:
-            if state == 1:
-                phases += 1
-            state = -1
-    turns = 0
-    if len(segment) > 7:
-        win = min(11, len(segment) if len(segment) % 2 else len(segment) - 1)
-        win = max(5, win)
-        smooth = sig.savgol_filter(segment, win, 2) if len(
-            segment) >= win else segment
-        d1 = np.diff(smooth)
-        extrema = np.where(d1[:-1] * d1[1:] < 0)[0] + 1
-        if len(extrema) > 1:
-            last = smooth[extrema[0]]
-            for idx in extrema[1:]:
-                cur = smooth[idx]
-                if abs(cur - last) >= turn_threshold_uv:
-                    turns += 1
-                    last = cur
-    return int(phases), int(turns)
 
 
 # =============================================================================
 # V2.2 CLINICAL GOVERNANCE HELPERS
 # =============================================================================
 
-def _v22_event_times_for_unit(unit):
-    stats = unit.get('stats') or {}
-    times = stats.get('times_s') or []
-    try:
-        return sorted(float(x) for x in times if np.isfinite(float(x)))
-    except Exception:
-        return []
 
 
-def _v22_count_bouts(times_s, break_ms=None):
-    if break_ms is None:
-        break_ms = CFG.get('v21_bout_break_ms', 500.0)
-    times = sorted(float(x) for x in times_s)
-    if not times:
-        return 0
-    bouts = 1
-    for a, b in zip(times[:-1], times[1:]):
-        if (b - a) * 1000.0 > float(break_ms):
-            bouts += 1
-    return int(bouts)
 
 
-def _v22_unit_event_snips(unit):
-    arr = unit.get('event_snips', [])
-    try:
-        return [np.asarray(x, dtype=float) for x in arr]
-    except Exception:
-        return []
 
 
-def _v22_unit_amp_summary(unit):
-    amps = []
-    for snip in _v22_unit_event_snips(unit):
-        if snip.size:
-            amps.append(float(np.max(snip) - np.min(snip)))
-    metrics = unit.get('template_metrics') or {}
-    tmpl_amp = safe_float(metrics.get('amp_uv'), np.nan)
-    if np.isfinite(tmpl_amp):
-        amps.append(float(tmpl_amp))
-    if not amps:
-        return np.nan, np.nan
-    return float(np.nanmedian(amps)), float(np.nanmax(amps))
 
 
-def _v22_unit_median_template_r(unit):
-    temp = np.asarray(unit.get('template', []), dtype=float)
-    if temp.size < 3:
-        return safe_float(unit.get('confidence'), 0.0)
-    on = int(unit.get('onset', 0))
-    off = int(unit.get('offset', len(temp) - 1))
-    on = max(0, min(on, len(temp)-1))
-    off = max(on, min(off, len(temp)-1))
-    tseg = temp[on:off+1]
-    vals = []
-    for snip in _v22_unit_event_snips(unit):
-        if len(snip) == len(temp):
-            r = safe_corrcoef(snip[on:off+1], tseg)
-            if np.isfinite(r):
-                vals.append(float(r))
-    if vals:
-        return float(np.median(vals))
-    return float(max(0.0, min(1.0, safe_float(unit.get('confidence'), 0.0))))
 
 
-def _v22_load_alias_rows(alias_matrix_path):
-    rows = []
-    if not alias_matrix_path or not os.path.exists(alias_matrix_path):
-        return rows
-    try:
-        with open(alias_matrix_path, 'r', newline='', encoding='utf-8') as f:
-            rows = list(csv.DictReader(f))
-    except Exception:
-        rows = []
-    return rows
 
 
-def _v22_best_alias_for_unit(label, alias_rows, cfg=None):
-    cfg = cfg or CFG
-    label = _v21_clean_unit_label(label)
-    best_target, best_score, best_status = '', 0.0, ''
-    for r in alias_rows or []:
-        a = _v21_clean_unit_label(r.get('Unit_A'))
-        b = _v21_clean_unit_label(r.get('Unit_B'))
-        if label not in (a, b):
-            continue
-        score = safe_float(r.get('Alias_Score'), 0.0)
-        status = _safe_str(r.get('Alias_Status'))
-        if score > best_score:
-            best_score = float(score)
-            best_target = b if a == label else a
-            best_status = status
-    return best_target, best_score, best_status
 
 
-def _v22_has_severe_alias(label, alias_rows, same_group_members=None, cfg=None):
-    cfg = cfg or CFG
-    label = _v21_clean_unit_label(label)
-    same_group_members = set(_v21_clean_unit_label(x)
-                             for x in (same_group_members or []))
-    for r in alias_rows or []:
-        a = _v21_clean_unit_label(r.get('Unit_A'))
-        b = _v21_clean_unit_label(r.get('Unit_B'))
-        if label not in (a, b):
-            continue
-        other = b if a == label else a
-        if other in same_group_members:
-            continue
-        score = safe_float(r.get('Alias_Score'), 0.0)
-        status = _safe_str(r.get('Alias_Status'))
-        if score >= float(cfg.get('v22_severe_alias_score', 90.0)) and status != 'No_Alias':
-            return True
-    return False
 
 
-def _v22_event_feature_rows_for_unit(unit, event_features_map=None):
-    if not event_features_map:
-        return []
-    uid = unit.get('unit_id')
-    rows = event_features_map.get(uid, [])
-    if rows:
-        return rows
-    try:
-        return event_features_map.get(int(uid), [])
-    except Exception:
-        return []
 
 
-def _v22_boundary_clipped_count(unit, event_features_map=None):
-    rows = _v22_event_feature_rows_for_unit(unit, event_features_map)
-    return int(sum(1 for r in rows if as_bool(r.get('Boundary_Clipped_Flag', False))))
 
 
-def _v22_har_metrics_from_event_rows(rows, cfg=None):
-    cfg = cfg or CFG
-    har_count = 0
-    max_clin, max_core, med_noise = 0.0, 0.0, np.nan
-    noises = []
-    for r in rows or []:
-        clin = safe_float(r.get('Clinical_Amplitude_uV'), np.nan)
-        core = safe_float(r.get('Core_Amplitude_uV'), np.nan)
-        noise = safe_float(r.get('Local_Noise_uV'), np.nan)
-        if np.isfinite(noise):
-            noises.append(noise)
-        if np.isfinite(clin):
-            max_clin = max(max_clin, float(abs(clin)))
-        if np.isfinite(core):
-            max_core = max(max_core, float(abs(core)))
-        clin_ok = np.isfinite(clin) and np.isfinite(noise) and noise > 0 and abs(clin) >= max(float(
-            cfg.get('v22_har_amp_absolute_uv', 500.0)), float(cfg.get('v22_har_amp_noise_mult', 10.0)) * noise)
-        core_ok = np.isfinite(core) and np.isfinite(noise) and noise > 0 and abs(core) >= max(float(cfg.get(
-            'v22_har_core_amp_absolute_uv', 300.0)), float(cfg.get('v22_har_core_amp_noise_mult', 8.0)) * noise)
-        abs_ok = (np.isfinite(clin) and abs(clin) >= float(cfg.get('v22_har_amp_absolute_uv', 500.0))) or (
-            np.isfinite(core) and abs(core) >= float(cfg.get('v22_har_core_amp_absolute_uv', 300.0)))
-        if clin_ok or core_ok or abs_ok:
-            har_count += 1
-    if noises:
-        med_noise = float(np.nanmedian(noises))
-    return har_count, max_clin, max_core, med_noise
 
 
-def _v22_apply_row_har(row, filt_roi=None, cfg=None):
-    cfg = cfg or CFG
-    rr = dict(row)
-    amp = _v21_peak_abs_uv(rr, filt_roi=filt_roi)
-    noise = safe_float(
-        rr.get('Local_Noise_uV', rr.get('local_noise_uv', np.nan)))
-    har = False
-    if np.isfinite(amp) and amp >= float(cfg.get('v22_har_amp_absolute_uv', 500.0)):
-        har = True
-    if np.isfinite(amp) and np.isfinite(noise) and noise > 0 and amp >= float(cfg.get('v22_har_amp_noise_mult', 10.0)) * noise:
-        har = True
-    if har:
-        clipped = as_bool(rr.get('Boundary_Clipped_Flag', False))
-        if not rr.get('v22_display_class') or rr.get('v22_display_class') in ['Rejected', 'SuppressedResidual', 'SuppressedLowN', 'HighAmpReviewOnly']:
-            rr['v22_display_class'] = 'Review'
-        rr['v22_boundary_clipped_review'] = clipped
-        rr['v22_clinical_visibility'] = True
-        rr['v22_high_amp_review'] = True
-        rr['v22_display_reason'] = (
-            'High-amplitude review; boundary clipped'
-            if clipped else
-            'High-amplitude review'
-        )
-    return rr
 
 
 def _v22_eval_peeled_tail(primary, secondary, fs):
@@ -5231,836 +3491,36 @@ def _v22_eval_peeled_tail(primary, secondary, fs):
     return out
 
 
-def _apply_v22_family_promotion_gate(units_data, master_event_table, alias_matrix_path=None,
-                                     event_features_map=None, filt_roi=None, cfg=None):
-    cfg = cfg or CFG
-    alias_rows = _v22_load_alias_rows(alias_matrix_path)
-    label_to_unit = {
-        u.get('registry_id'): u for u in units_data if u and u.get('registry_id')}
-    groups = cfg.get('v21_clinical_display_groups', {}) or {}
-    unit_to_group = {}
-    group_status = {}
-
-    # First compute cumulative group governance so low-support signal-derived members are preserved.
-    for group, members in groups.items():
-        member_units = [label_to_unit.get(
-            _v21_clean_unit_label(m)) for m in members]
-        member_units = [u for u in member_units if u is not None]
-        if not member_units:
-            continue
-        for m in members:
-            unit_to_group[_v21_clean_unit_label(m)] = str(group)
-        pooled_times = []
-        pooled_rs = []
-        max_amp = 0.0
-        for u in member_units:
-            pooled_times.extend(_v22_event_times_for_unit(u))
-            pooled_rs.append(_v22_unit_median_template_r(u))
-            _, u_max = _v22_unit_amp_summary(u)
-            if np.isfinite(u_max):
-                max_amp = max(max_amp, u_max)
-        n_events = sum(int(u.get('n_events', 0)) for u in member_units)
-        n_bouts = _v22_count_bouts(
-            pooled_times, cfg.get('v21_bout_break_ms', 500.0))
-        med_r = float(np.nanmedian(pooled_rs)) if pooled_rs else 0.0
-        confirmed = (n_events >= int(cfg.get('v22_promotion_confirmed_min_events', 10)) and
-                     n_bouts >= int(cfg.get('v22_promotion_confirmed_min_bouts', 2)) and
-                     med_r >= float(cfg.get('v22_promotion_confirmed_min_median_r', 0.85)))
-        group_status[str(group)] = {
-            'promotion_status': 'ConfirmedFamily' if confirmed else 'ReviewCandidate',
-            'n_events': n_events,
-            'n_bouts': n_bouts,
-            'median_r': med_r,
-            'max_amp': max_amp,
-        }
-
-    for u in units_data:
-        if u is None:
-            continue
-        label = _v21_clean_unit_label(u.get('registry_id'))
-        n_events = int(u.get('n_events', 0))
-        times = _v22_event_times_for_unit(u)
-        n_bouts = _v22_count_bouts(times, cfg.get('v21_bout_break_ms', 500.0))
-        med_amp, max_amp = _v22_unit_amp_summary(u)
-        med_r = _v22_unit_median_template_r(u)
-        event_rows = _v22_event_feature_rows_for_unit(u, event_features_map)
-        har_count, max_clin, max_core, med_noise = _v22_har_metrics_from_event_rows(
-            event_rows, cfg)
-        clipped_count = _v22_boundary_clipped_count(u, event_features_map)
-        clipped = clipped_count > 0
-        group = unit_to_group.get(label, '')
-        same_group_members = groups.get(group, []) if group else []
-        severe_alias = _v22_has_severe_alias(
-            label, alias_rows, same_group_members=same_group_members, cfg=cfg)
-        best_alias_target, best_alias_score, best_alias_status = _v22_best_alias_for_unit(
-            label, alias_rows, cfg)
-        peeled_tail_dominated = bool(u.get('peeled_tail_dominated', False))
-
-        if group and group_status.get(group, {}).get('promotion_status') == 'ConfirmedFamily':
-            status = 'ConfirmedFamily'
-            reason = f'Cumulative group {group} confirmed; Level-1 provenance preserved.'
-        elif (n_events >= int(cfg.get('v22_promotion_confirmed_min_events', 10)) and
-              n_bouts >= int(cfg.get('v22_promotion_confirmed_min_bouts', 2)) and
-              med_r >= float(cfg.get('v22_promotion_confirmed_min_median_r', 0.85)) and
-              not severe_alias and not peeled_tail_dominated):
-            status = 'ConfirmedFamily'
-            reason = 'Passes recurrence, bout, correlation and alias-safety gates.'
-        elif (n_events >= int(cfg.get('v22_promotion_giant_min_events', 5)) and
-              max_amp > float(cfg.get('v22_promotion_giant_amp_uv', 1000.0)) and
-              med_r >= float(cfg.get('v22_promotion_giant_min_median_r', 0.90)) and
-              not clipped and not severe_alias and not peeled_tail_dominated):
-            status = 'ProbableLateRecruitedGiant'
-            reason = 'High-amplitude recurrent late-recruitment candidate; kept separate from confirmed clean stats.'
-        elif n_events >= int(cfg.get('v22_promotion_review_min_events', 3)):
-            status = 'ReviewCandidate'
-            reason = 'Recurrent but not cleanly confirmed; requires reviewer adjudication.'
-            if severe_alias:
-                reason += f' Severe alias with {best_alias_target} (score={best_alias_score:.1f}).'
-        elif har_count > 0:
-            status = 'HighAmpReviewOnly'
-            reason = 'Low-N but saved by high-amplitude clinical visibility override.'
-        elif peeled_tail_dominated:
-            status = 'SuppressedResidual'
-            reason = 'Dominated by peeled-tail residual evidence.'
-        else:
-            status = 'SuppressedLowN'
-            reason = f'Insufficient recurrence for family promotion (N={n_events}).'
-
-        if har_count > 0:
-            display_class = 'Review' if status in [
-                'Rejected', 'SuppressedResidual', 'SuppressedLowN', 'HighAmpReviewOnly'] else status
-            u['v22_boundary_clipped_review'] = clipped
-            u['v22_display_reason'] = (
-                'High-amplitude review; boundary clipped'
-                if clipped else
-                'High-amplitude review'
-            )
-            clinical_visibility = True
-        else:
-            display_class = status
-            clinical_visibility = status in (
-                'ConfirmedFamily', 'ProbableLateRecruitedGiant', 'ReviewCandidate')
-
-        u['promotion_status'] = status
-        u['v22_promotion_status'] = status
-        u['v22_promotion_reason'] = reason
-        u['v22_display_class'] = display_class
-        u['v22_clinical_visibility'] = bool(clinical_visibility)
-        u['v22_include_in_clean_stats'] = bool(status == 'ConfirmedFamily')
-        u['v22_n_bouts'] = int(n_bouts)
-        u['v22_median_r_to_template'] = float(med_r)
-        u['v22_median_amp_uv'] = float(
-            med_amp) if np.isfinite(med_amp) else np.nan
-        u['v22_max_amp_uv'] = float(
-            max(max_amp if np.isfinite(max_amp) else 0.0, max_clin, max_core))
-        u['v22_local_noise_uv'] = med_noise
-        u['v22_har_event_count'] = int(har_count)
-        u['v22_boundary_clipped_count'] = int(clipped_count)
-        u['v22_best_alias_target'] = best_alias_target
-        u['v22_best_alias_score'] = float(best_alias_score)
-        u['v22_best_alias_status'] = best_alias_status
-
-    unit_by_id = {
-        int(u['unit_id']): u for u in units_data if u is not None and 'unit_id' in u}
-    for row in master_event_table:
-        u = unit_by_id.get(int(row.get('unit_id', -999999)))
-        if u is None:
-            continue
-        row['v22_promotion_status'] = u.get('v22_promotion_status', '')
-        row['v22_display_class'] = u.get('v22_display_class', '')
-        row['v22_clinical_visibility'] = bool(
-            u.get('v22_clinical_visibility', False))
-        row['v22_include_in_clean_stats'] = bool(
-            u.get('v22_include_in_clean_stats', False))
-        row['v22_promotion_reason'] = u.get('v22_promotion_reason', '')
-        row['used_for_clean_stats'] = bool(
-            u.get('v22_include_in_clean_stats', False))
-        if u.get('v22_display_class') == 'Review' or u.get('v22_high_amp_review'):
-            row['v22_high_amp_review'] = True
-            row['v21_high_amp_review'] = True
-            if u.get('v22_display_class') == 'Review':
-                row['v21_display_label'] = 'Review'
-    return units_data, master_event_table
 
 
-def write_v22_clinical_governance_rationale(output_dir, units_data, cfg=None):
-    cfg = cfg or CFG
-    path = os.path.join(output_dir, 'V2_2_Clinical_Governance_Rationale.csv')
-    fields = [
-        'Unit_Label', 'Original_Class', 'Promotion_Status', 'Display_Class', 'Clinical_Visibility', 'Include_In_Clean_Stats',
-        'N_Events', 'N_Bouts', 'Median_R_To_Template', 'Median_Amplitude_uV', 'Max_Amplitude_uV', 'Local_Noise_uV',
-        'HighAmp_Review_Event_Count', 'Boundary_Clipped_Count', 'Best_Alias_Target', 'Best_Alias_Score', 'Best_Alias_Status',
-        'Suppression_Category', 'Suppression_Reason'
-    ]
-    rows = []
-    for u in units_data or []:
-        if u is None:
-            continue
-        status = _safe_str(u.get('v22_promotion_status',
-                           u.get('promotion_status', '')))
-        display = _safe_str(u.get('v22_display_class', ''))
-        visible = bool(u.get('v22_clinical_visibility', False))
-        include_clean = bool(u.get('v22_include_in_clean_stats', False))
-        if status == 'ConfirmedFamily':
-            category = 'Confirmed'
-        elif display == 'Review' or (visible and u.get('v22_har_event_count', 0) > 0):
-            category = 'HighAmpReviewVisible'
-        elif visible:
-            category = 'VisibleReview'
-        else:
-            category = 'Suppressed'
-        rows.append({
-            'Unit_Label': u.get('registry_id', ''),
-            'Original_Class': u.get('class', ''),
-            'Promotion_Status': status,
-            'Display_Class': display,
-            'Clinical_Visibility': visible,
-            'Include_In_Clean_Stats': include_clean,
-            'N_Events': u.get('n_events', ''),
-            'N_Bouts': u.get('v22_n_bouts', ''),
-            'Median_R_To_Template': f"{safe_float(u.get('v22_median_r_to_template'), np.nan):.3f}" if np.isfinite(safe_float(u.get('v22_median_r_to_template'), np.nan)) else '',
-            'Median_Amplitude_uV': f"{safe_float(u.get('v22_median_amp_uv'), np.nan):.1f}" if np.isfinite(safe_float(u.get('v22_median_amp_uv'), np.nan)) else '',
-            'Max_Amplitude_uV': f"{safe_float(u.get('v22_max_amp_uv'), np.nan):.1f}" if np.isfinite(safe_float(u.get('v22_max_amp_uv'), np.nan)) else '',
-            'Local_Noise_uV': f"{safe_float(u.get('v22_local_noise_uv'), np.nan):.1f}" if np.isfinite(safe_float(u.get('v22_local_noise_uv'), np.nan)) else '',
-            'HighAmp_Review_Event_Count': u.get('v22_har_event_count', 0),
-            'Boundary_Clipped_Count': u.get('v22_boundary_clipped_count', 0),
-            'Best_Alias_Target': u.get('v22_best_alias_target', ''),
-            'Best_Alias_Score': f"{safe_float(u.get('v22_best_alias_score'), 0.0):.1f}",
-            'Best_Alias_Status': u.get('v22_best_alias_status', ''),
-            'Suppression_Category': category,
-            'Suppression_Reason': u.get('v22_promotion_reason', ''),
-        })
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
-    return path
 
 
-def write_v22_template_morphology_governance(output_dir, units_data, event_features_map=None, cfg=None):
-    cfg = cfg or CFG
-    path = os.path.join(output_dir, 'V2_2_Template_Morphology_Governance.csv')
-    fields = ['Registry_ID', 'Unit_Class', 'N_Events', 'Core_Template_Morphology', 'Morphology_Status', 'Deadband_Set_uV',
-              'Phase_Set', 'Turn_Set', 'Phase_Stable', 'Turn_Stable', 'Late_Component_Status', 'Late_Component_Fraction_V22']
-    rows = []
-    for u in units_data or []:
-        if u is None or 'template' not in u:
-            continue
-        temp = np.asarray(u['template'], dtype=float)
-        on = int(u.get('onset', 0))
-        off = int(u.get('offset', len(temp)-1))
-        seg = temp[max(0, on):min(len(temp), off+1)]
-        noise = safe_float(u.get('noise_level_uv'), 15.0)
-        dbs = [float(cfg.get('v21_template_min_deadband_uv', 10.0))]
-        for mult in cfg.get('v21_template_deadband_multipliers', (1.0, 1.5, 2.0)):
-            dbs.append(
-                max(float(cfg.get('v21_template_min_deadband_uv', 10.0)), float(mult) * noise))
-        dbs = sorted(set(round(x, 3) for x in dbs))
-        phase_set, turn_set = [], []
-        for db in dbs:
-            ph, tu = _v21_template_phase_turn_counts(seg, db, float(
-                cfg.get('v21_template_turn_threshold_uv', 20.0)))
-            phase_set.append(ph)
-            turn_set.append(tu)
-        phase_stable = (max(phase_set) - min(phase_set)
-                        <= 1) if phase_set else False
-        turn_stable = (max(turn_set) - min(turn_set)
-                       <= 2) if turn_set else False
-        med_phase = float(np.median(phase_set)) if phase_set else 1.0
-        med_turn = float(np.median(turn_set)) if turn_set else 0.0
-        n_events = int(u.get('n_events', 0))
-        if med_phase >= cfg.get('rc4_poly_phase_min', 5):
-            core_morph = 'Polyphasic_Template'
-        elif med_turn >= cfg.get('rc4_complex_turn_min', 6):
-            core_morph = 'Complex_Serrated_Template'
-        else:
-            core_morph = 'Simple_or_NonSpecific_Template'
-        if n_events < int(cfg.get('v22_morphology_robust_min_events', 5)):
-            morph_status = 'SingleEvent_MorphologyReview'
-        elif (phase_stable and turn_stable) and core_morph != 'Simple_or_NonSpecific_Template':
-            morph_status = 'Robust_Complex_Template'
-        elif not phase_stable or not turn_stable:
-            morph_status = 'Noise_or_Filter_Sensitive_Morphology_Review'
-        else:
-            morph_status = 'NonRobust_or_Simple_Morphology'
-        ev_rows = _v22_event_feature_rows_for_unit(u, event_features_map)
-        late_hits = 0
-        valid = 0
-        for r in ev_rows:
-            if r.get('Feature_Status') != 'VALID':
-                continue
-            valid += 1
-            late_area = safe_float(r.get('Late_Area_Ratio'), 0.0)
-            dur_ratio = safe_float(
-                r.get('Clinical_to_Core_Duration_Ratio'), 1.0)
-            latency_proxy = max(0.0, (safe_float(r.get(
-                'Clinical_Duration_ms'), 0.0) - safe_float(r.get('Core_Duration_ms'), 0.0)))
-            if late_area >= float(cfg.get('v22_late_comp_area_ratio_min', 0.60)) and latency_proxy >= float(cfg.get('v22_late_comp_latency_ms', 3.0)):
-                late_hits += 1
-        late_frac = late_hits / valid if valid else 0.0
-        late_status = 'LateComponentReview' if late_frac >= 0.50 else 'NormalTail_or_NonDiscriminative'
-        rows.append({
-            'Registry_ID': u.get('registry_id', ''), 'Unit_Class': u.get('class', ''), 'N_Events': n_events,
-            'Core_Template_Morphology': core_morph, 'Morphology_Status': morph_status,
-            'Deadband_Set_uV': ';'.join(f'{x:.2f}' for x in dbs),
-            'Phase_Set': ';'.join(map(str, phase_set)), 'Turn_Set': ';'.join(map(str, turn_set)),
-            'Phase_Stable': phase_stable, 'Turn_Stable': turn_stable,
-            'Late_Component_Status': late_status, 'Late_Component_Fraction_V22': f'{late_frac:.2f}',
-        })
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
-    return path
 
 
-def write_v21_template_alias_candidate_matrix(output_dir, units_data, fs, cfg=None):
-    cfg = cfg or CFG
-    path = os.path.join(output_dir, 'V2_1_Template_Alias_Candidate_Matrix.csv')
-    eligible = [u for u in units_data if u is not None and u.get(
-        'registry_id') and ('template' in u)]
-    fields = ['Unit_A', 'Unit_B', 'Alias_Status', 'Alias_Score', 'Core_R', 'Full_R', 'Tail_R', 'BestLag_ms',
-              'Polarity_Match', 'Duration_Ratio', 'Amplitude_Ratio', 'Phase_Diff', 'Turn_Diff', 'Recommended_Action']
-    rows = []
-    max_lag = int(cfg.get('lag_tolerance_ms', 1.0) * fs / 1000.0)
-    for i, uA in enumerate(eligible):
-        for uB in eligible[i+1:]:
-            labA, labB = uA.get('registry_id'), uB.get('registry_id')
-            tA, tB = np.asarray(uA['template'], float), np.asarray(
-                uB['template'], float)
-            n = min(len(tA), len(tB))
-            tA = tA[:n]
-            tB = tB[:n]
-            full_r, tau = _v21_best_lag_r(tA, tB, max_lag)
-            onA, offA = int(uA.get('onset', 0)), int(uA.get('offset', n-1))
-            onB, offB = int(uB.get('onset', 0)), int(uB.get('offset', n-1))
-            core_on, core_off = max(0, min(onA, onB)), min(
-                n-1, max(offA, offB))
-            core_r, _ = _v21_best_lag_r(
-                tA[core_on:core_off+1], tB[core_on:core_off+1], max_lag) if core_off-core_on >= 3 else (0.0, 0)
-            tail_start = min(n-1, core_off + 1)
-            tail_r, _ = _v21_best_lag_r(
-                tA[tail_start:], tB[tail_start:], max_lag) if n-tail_start >= 3 else (0.0, 0)
-            mA = uA.get('template_metrics') or {}
-            mB = uB.get('template_metrics') or {}
-            ampA, ampB = safe_float(
-                mA.get('amp_uv')), safe_float(mB.get('amp_uv'))
-            durA, durB = safe_float(
-                mA.get('dur_ms')), safe_float(mB.get('dur_ms'))
-            phA, phB = safe_float(
-                mA.get('phases')), safe_float(mB.get('phases'))
-            tuA, tuB = safe_float(
-                mA.get('turns')), safe_float(mB.get('turns'))
-            amp_ratio = min(ampA, ampB)/max(ampA, ampB) if np.isfinite(
-                ampA) and np.isfinite(ampB) and max(ampA, ampB) > 0 else 0.0
-            dur_ratio = min(durA, durB)/max(durA, durB) if np.isfinite(
-                durA) and np.isfinite(durB) and max(durA, durB) > 0 else 0.0
-            phase_diff = abs(
-                phA-phB) if np.isfinite(phA) and np.isfinite(phB) else 99
-            turn_diff = abs(
-                tuA-tuB) if np.isfinite(tuA) and np.isfinite(tuB) else 99
-            polarity_match = int(
-                np.sign(tA[np.argmax(np.abs(tA))]) == np.sign(tB[np.argmax(np.abs(tB))]))
-            hard_fail = (core_r < cfg.get('v21_alias_core_r_floor', 0.70) or not polarity_match or
-                         dur_ratio < cfg.get('v21_alias_duration_ratio_min', 0.55) or
-                         amp_ratio < cfg.get('v21_alias_amplitude_ratio_min', 0.20))
-            score = (30*core_r + 20*full_r + 15*tail_r + 10*polarity_match +
-                     8*min(1.0, dur_ratio) + 5*max(0, 1 - phase_diff/max(1, cfg.get('v21_alias_phase_diff_max', 3))) +
-                     5*max(0, 1 - turn_diff/max(1, cfg.get('v21_alias_turn_diff_max', 5))) + 2*min(1.0, amp_ratio) + 5*1.0)
-            if hard_fail:
-                status = 'No_Alias'
-            elif score >= cfg.get('v21_alias_strong_threshold', 80.0):
-                status = 'Strong_Alias_Candidate'
-            elif score >= cfg.get('v21_alias_moderate_threshold', 65.0):
-                status = 'Moderate_Alias_Candidate'
-            elif score >= cfg.get('v21_alias_weak_threshold', 50.0):
-                status = 'Weak_Alias_Candidate'
-            else:
-                status = 'No_Alias'
-            action = 'Review as possible sibling; do not merge automatically.' if status != 'No_Alias' else 'Keep separate.'
-            rows.append({'Unit_A': labA, 'Unit_B': labB, 'Alias_Status': status, 'Alias_Score': f'{score:.3f}',
-                         'Core_R': f'{core_r:.3f}', 'Full_R': f'{full_r:.3f}', 'Tail_R': f'{tail_r:.3f}',
-                         'BestLag_ms': f'{(tau/fs*1000.0):.3f}', 'Polarity_Match': polarity_match,
-                         'Duration_Ratio': f'{dur_ratio:.3f}', 'Amplitude_Ratio': f'{amp_ratio:.3f}',
-                         'Phase_Diff': phase_diff, 'Turn_Diff': turn_diff, 'Recommended_Action': action})
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
-    return path
 
 
-def write_v21_template_morphology_robustness(output_dir, units_data, cfg=None):
-    cfg = cfg or CFG
-    path = os.path.join(output_dir, 'V2_1_Template_Morphology_Robustness.csv')
-    fields = ['Registry_ID', 'Unit_Class', 'N_Events', 'Noise_uV', 'Deadband_Set_uV', 'Phase_Set', 'Turn_Set',
-              'Phase_Stable', 'Turn_Stable', 'Robust_Polyphasic', 'Robust_Complex', 'Morphology_Robustness_Status']
-    rows = []
-    for u in units_data:
-        if u is None or 'template' not in u:
-            continue
-        temp = np.asarray(u['template'], float)
-        on = int(u.get('onset', 0))
-        off = int(u.get('offset', len(temp)-1))
-        seg = temp[max(0, on):min(len(temp), off+1)]
-        noise = safe_float(u.get('noise_level_uv'), 15.0)
-        dbs = [float(cfg.get('v21_template_min_deadband_uv', 10.0))]
-        for mult in cfg.get('v21_template_deadband_multipliers', (1.0, 1.5, 2.0)):
-            dbs.append(
-                max(float(cfg.get('v21_template_min_deadband_uv', 10.0)), float(mult)*noise))
-        # Unique sorted deadbands.
-        dbs = sorted(set(round(x, 3) for x in dbs))
-        phase_set = []
-        turn_set = []
-        for db in dbs:
-            ph, tu = _v21_template_phase_turn_counts(seg, db, float(
-                cfg.get('v21_template_turn_threshold_uv', 20.0)))
-            phase_set.append(ph)
-            turn_set.append(tu)
-        phase_stable = (max(phase_set)-min(phase_set)
-                        <= 1) if phase_set else False
-        turn_stable = (max(turn_set)-min(turn_set) <= 2) if turn_set else False
-        robust_poly = phase_stable and np.median(
-            phase_set) >= cfg.get('rc4_poly_phase_min', 5)
-        robust_complex = turn_stable and np.median(
-            turn_set) >= cfg.get('rc4_complex_turn_min', 6)
-        if robust_poly or robust_complex:
-            status = 'Robust_Morphology_Tag_Supported'
-        elif not phase_stable or not turn_stable:
-            status = 'Noise_or_Filter_Sensitive_Morphology_Review'
-        else:
-            status = 'Simple_or_NonSpecific_Template'
-        rows.append({'Registry_ID': u.get('registry_id', ''), 'Unit_Class': u.get('class', ''), 'N_Events': u.get('n_events', ''),
-                     'Noise_uV': f'{noise:.3f}', 'Deadband_Set_uV': ';'.join(f'{x:.2f}' for x in dbs),
-                     'Phase_Set': ';'.join(map(str, phase_set)), 'Turn_Set': ';'.join(map(str, turn_set)),
-                     'Phase_Stable': phase_stable, 'Turn_Stable': turn_stable,
-                     'Robust_Polyphasic': robust_poly, 'Robust_Complex': robust_complex,
-                     'Morphology_Robustness_Status': status})
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
-    return path
 
 # =============================================================================
 # V2.0-RC3 FULL TIMELINE + FIRING RATE EXPORTS
 # =============================================================================
 
 
-def _event_label_for_timeline(row):
-    if CFG.get('v21_enable', False):
-        lab = _safe_str(row.get('v21_display_label')
-                        or _v21_display_label_for_row(row))
-        return lab if lab else 'UNKNOWN'
-    return _safe_str(
-        row.get('RC3B_Plot_Label')
-        or row.get('presentation_label')
-        or row.get('display_label')
-        or row.get('level_1_label')
-        or 'UNKNOWN'
-    )
 
 
-def write_v20_rc3_per_second_motor_unit_firing_table(output_dir, master_event_table, roi_start, roi_end):
-    """
-    V2.1 cumulative per-second firing table.
-    Uses clinical display labels, so F1/F2 rows are cumulative when configured.
-    Only moderate-confidence and above events are included by default.
-    """
-    path = os.path.join(
-        output_dir, "V2_1_Per_Second_Cumulative_Motor_Unit_Firing_Table.csv")
-    bin_width = float(CFG.get("timeline_bin_width_s", 1.0))
-    include_suppressed = bool(CFG.get("timeline_include_suppressed", False))
-
-    usable = []
-    for r in master_event_table:
-        if not np.isfinite(safe_float(r.get('time_s'))):
-            continue
-        if (not include_suppressed) and as_bool(r.get('is_plot_suppressed', False)):
-            continue
-        if CFG.get('v21_enable', False) and not _v21_visible_in_clinical(r, units_data=None, filt_roi=None, cfg=CFG):
-            continue
-        label = _event_label_for_timeline(r)
-        if not label or label in {'R?', 'UNKNOWN'}:
-            continue
-        rr = dict(r)
-        rr['_timeline_label'] = label
-        usable.append(rr)
-
-    labels = sorted({r['_timeline_label']
-                    for r in usable}, key=_natural_registry_sort_key)
-    rows = []
-    for b0 in np.arange(float(roi_start), float(roi_end), bin_width):
-        b1 = b0 + bin_width
-        for label in labels:
-            events = [r for r in usable if r['_timeline_label'] ==
-                      label and b0 <= safe_float(r.get('time_s')) < b1]
-            times = sorted(safe_float(r.get('time_s')) for r in events)
-            times = [t for t in times if np.isfinite(t)]
-            contributing_l1 = sorted({_v21_level1_label(
-                r) for r in events if _v21_level1_label(r)}, key=_natural_registry_sort_key)
-            rows.append({
-                'Bin_Start_s': f'{b0:.3f}',
-                'Bin_End_s': f'{b1:.3f}',
-                'Clinical_Label': label,
-                'N_Events': len(times),
-                'Rate_Hz': f'{len(times) / bin_width:.3f}',
-                'Contributing_Level1_Labels': ';'.join(contributing_l1),
-                'Event_Times_s': ';'.join(f'{t:.5f}' for t in times),
-            })
-    fieldnames = ['Bin_Start_s', 'Bin_End_s', 'Clinical_Label',
-                  'N_Events', 'Rate_Hz', 'Contributing_Level1_Labels', 'Event_Times_s']
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    return path
 
 
-def write_v20_rc3_instantaneous_firing_rate_table(output_dir, master_event_table):
-    """
-    V2.1 bout-aware instantaneous firing table.
-    Does not compute normal IFR across long gaps, cross-Level-1 group transitions, or doublets.
-    Those are classified explicitly instead of being hidden or misreported as physiology.
-    """
-    path = os.path.join(
-        output_dir, "V2_1_Bout_Aware_Instantaneous_Firing_Table.csv")
-    include_suppressed = bool(CFG.get("timeline_include_suppressed", False))
-
-    usable = []
-    for r in master_event_table:
-        if not np.isfinite(safe_float(r.get('time_s'))):
-            continue
-        if (not include_suppressed) and as_bool(r.get('is_plot_suppressed', False)):
-            continue
-        if CFG.get('v21_enable', False) and not _v21_visible_in_clinical(r, units_data=None, filt_roi=None, cfg=CFG):
-            continue
-        label = _event_label_for_timeline(r)
-        if not label or label in {'R?', 'UNKNOWN'}:
-            continue
-        rr = dict(r)
-        rr['_timeline_label'] = label
-        rr['_level1'] = _v21_level1_label(rr)
-        usable.append(rr)
-
-    labels = sorted({r['_timeline_label']
-                    for r in usable}, key=_natural_registry_sort_key)
-    fieldnames = [
-        'Clinical_Label', 'Event_ID', 'Bout_ID', 'Current_Event_Time_s', 'Previous_Event_Time_s',
-        'ISI_ms', 'IFR_Hz', 'Timing_Status', 'Current_Level1_Label', 'Previous_Level1_Label',
-        'Is_Cross_Level1_Group_ISI', 'Original_Level_1_Label', 'Presentation_Label'
-    ]
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for label in labels:
-            lbl_rows = sorted([r for r in usable if r['_timeline_label']
-                              == label], key=lambda x: safe_float(x.get('time_s')))
-            prev = None
-            bout_id = 0
-            events_in_bout = 0
-            for r in lbl_rows:
-                curr_t = safe_float(r.get('time_s'))
-                curr_l1 = r.get('_level1', '')
-                if prev is None:
-                    isi_ms = np.nan
-                    ifr_hz = np.nan
-                    status = 'Bout_Start'
-                    cross_l1 = False
-                    bout_id += 1
-                    events_in_bout = 1
-                else:
-                    prev_t = safe_float(prev.get('time_s'))
-                    prev_l1 = prev.get('_level1', '')
-                    isi_ms = (curr_t - prev_t) * 1000.0
-                    cross_l1 = bool(curr_l1 != prev_l1)
-                    if cross_l1 and label in set((CFG.get('v21_clinical_display_groups') or {}).keys()):
-                        ifr_hz = np.nan
-                        status = 'Cross_Level1_Group_Event_Not_IFR'
-                    elif isi_ms <= 0:
-                        ifr_hz = np.nan
-                        status = 'NonPositive_ISI_Error'
-                    elif isi_ms < CFG.get('v21_doublet_isi_max_ms', 20.0):
-                        ifr_hz = 1000.0 / isi_ms
-                        status = 'Doublet_Candidate'
-                    elif CFG.get('v21_standard_isi_min_ms', 40.0) <= isi_ms <= CFG.get('v21_standard_isi_max_ms', 250.0):
-                        ifr_hz = 1000.0 / isi_ms
-                        status = 'Valid_Standard_IFR'
-                        events_in_bout += 1
-                    elif isi_ms >= CFG.get('v21_tracking_gap_ms', 1000.0):
-                        ifr_hz = np.nan
-                        status = 'Tracking_Gap_Reappearance'
-                        bout_id += 1
-                        events_in_bout = 1
-                    elif isi_ms >= CFG.get('v21_bout_break_ms', 500.0):
-                        ifr_hz = np.nan
-                        status = 'Bout_Break'
-                        bout_id += 1
-                        events_in_bout = 1
-                    else:
-                        ifr_hz = np.nan
-                        status = 'Outside_Standard_Bout_Window'
-                writer.writerow({
-                    'Clinical_Label': label,
-                    'Event_ID': r.get('event_id', ''),
-                    'Bout_ID': f'{label}_B{bout_id:03d}',
-                    'Current_Event_Time_s': f'{curr_t:.5f}',
-                    'Previous_Event_Time_s': '' if prev is None else f"{safe_float(prev.get('time_s')):.5f}",
-                    'ISI_ms': '' if not np.isfinite(isi_ms) else f'{isi_ms:.3f}',
-                    'IFR_Hz': '' if not np.isfinite(ifr_hz) else f'{ifr_hz:.3f}',
-                    'Timing_Status': status,
-                    'Current_Level1_Label': curr_l1,
-                    'Previous_Level1_Label': '' if prev is None else prev.get('_level1', ''),
-                    'Is_Cross_Level1_Group_ISI': str(cross_l1),
-                    'Original_Level_1_Label': r.get('original_level_1_label', r.get('level_1_label', '')),
-                    'Presentation_Label': r.get('presentation_label', r.get('display_label', '')),
-                })
-                prev = r
-    return path
 
 
-def plot_v20_rc3_full_timeline_raster(master_event_table, roi_start, roi_end, out_path):
-    """    
-    Full-ROI event timeline for all presentation labels.
-
-    This gives you the entire timeline view, not just bin-by-bin figures.    
-    """
-    include_suppressed = bool(CFG.get("timeline_include_suppressed", False))
-
-    rows = [
-        r for r in master_event_table
-        if np.isfinite(safe_float(r.get("time_s")))
-        and _event_label_for_timeline(r) not in {"", "UNKNOWN"}
-        and (include_suppressed or not str(r.get("is_plot_suppressed", "")).lower() in {"true", "1", "yes"})
-    ]
-
-    if not rows:
-        return None
-
-    labels = sorted({_event_label_for_timeline(r)
-                    for r in rows}, key=_natural_registry_sort_key)
-    y_map = {lab: i for i, lab in enumerate(labels)}
-
-    fig_h = max(5.0, 0.35 * len(labels) + 2.0)
-    fig, ax = plt.subplots(figsize=(18, fig_h))
-
-    for r in rows:
-        label = _event_label_for_timeline(r)
-        t = safe_float(r.get("time_s"))
-        y = y_map[label]
-
-        state = _safe_str(r.get("identity_review_state"))
-        marker = "D" if state == "REVIEW" else "|"
-        size = 36 if state == "REVIEW" else 90
-
-        ax.scatter(t, y, marker=marker, s=size)
-
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels)
-    ax.set_xlim(float(roi_start), float(roi_end))
-    ax.set_xlabel("Absolute Time (s)")
-    ax.set_title(
-        "V2.0-RC3 Full Timeline Raster — Presentation Labels; Level-1 Provenance Preserved")
-    ax.grid(True, axis="x", alpha=0.25)
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=int(CFG.get('v22l_plot_dpi', 200)),
-                bbox_inches="tight", facecolor="white")
-    plt.close(fig)
-    return out_path
 
 
-def plot_v20_rc4b_clean_clinical_timeline(master_event_table, roi_start, roi_end, out_path):
-    """
-    V2.1 doctor-facing cumulative clinical raster.
-    - One displayed identity = one row = one colour.
-    - F1/F2 rows are cumulative when the Level-1 label is in CFG['v21_clinical_display_groups'].
-    - Only moderate-confidence and above events are shown.
-    - High-amplitude rejected/unknown events are shown as HighAmpReview.
-    """
-    rows = []
-    for r in master_event_table:
-        t = safe_float(r.get('time_s'))
-        if not np.isfinite(t):
-            continue
-        # No waveform is available in this full timeline function, so only confidence/filter metadata is used.
-        if CFG.get('v21_enable', False):
-            if not _v21_visible_in_clinical(r, units_data=None, filt_roi=None, cfg=CFG):
-                continue
-            rr = dict(r)
-            rr['v21_display_label'] = _v21_display_label_for_row(rr)
-            rr['v21_assignment_confidence'] = _v21_assignment_confidence(rr)
-            rows.append(rr)
-        else:
-            if as_bool(r.get('is_plot_suppressed', False)) and not CFG.get('timeline_include_suppressed', False):
-                continue
-            label = _event_label_for_timeline(r)
-            if not label or label == 'UNKNOWN':
-                continue
-            rr = dict(r)
-            rr['v21_display_label'] = label
-            rows.append(rr)
-    if not rows:
-        return None
-    labels = sorted({_safe_str(r.get('v21_display_label')) for r in rows if _safe_str(
-        r.get('v21_display_label'))}, key=_natural_registry_sort_key)
-    y_map = {lab: i for i, lab in enumerate(labels)}
-    fig_h = max(4.8, 0.42 * len(labels) + 2.0)
-    fig, ax = plt.subplots(figsize=(18, fig_h))
-    cmap = plt.get_cmap('tab20')
-    for r in rows:
-        lab = _safe_str(r.get('v21_display_label'))
-        if not lab or lab not in y_map:
-            continue
-        t = safe_float(r.get('time_s'))
-        conf = safe_float(r.get('v21_assignment_confidence'),
-                          _v21_assignment_confidence(r))
-        col = _v21_color_for_display_label(lab, cmap)
-        if lab == CFG.get('v21_high_amp_review_label', 'HighAmpReview'):
-            marker, size, alpha = 'D', 60, 0.82
-        elif conf >= CFG.get('v21_high_confidence_threshold', 0.80):
-            marker, size, alpha = 'o', 42, 1.0
-        else:
-            marker, size, alpha = 'o', 38, 0.55
-        ax.scatter(t, y_map[lab], marker=marker, s=size, color=col,
-                   alpha=alpha, edgecolors='black', linewidths=0.4)
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels)
-    ax.set_xlim(float(roi_start), float(roi_end))
-    ax.set_xlabel('Absolute Time (s)')
-    ax.set_title(
-        'V2.1 Clean Clinical Timeline — cumulative F1/F2 rows; moderate+ confidence only')
-    ax.grid(True, axis='x', alpha=0.25)
-    ax.text(0.99, 0.02, 'solid=high confidence | faded=moderate | diamond=high-amplitude review',
-            transform=ax.transAxes, ha='right', va='bottom', fontsize=9,
-            bbox=dict(facecolor='white', edgecolor='grey', alpha=0.85))
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=int(CFG.get('v22l_plot_dpi', 200)),
-                bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-    return out_path
 
 # =============================================================================
 # V2.0 PHASE 1A: STRICT MEASUREMENT & EXPORT FUNCTIONS
 # =============================================================================
 
 
-def write_v20_phase1A_event_qemg_csv(output_dir, master_event_table, units_data, engine, filt_roi, fs, roi_start):
-    """V2.0 Phase 1A: Event-level qEMG measurement without clustering/display contamination."""
-    path = os.path.join(output_dir, 'V2_0_Phase1A_Event_qEMG_Features.csv')
-    qemg = qEMG_Feature_Extractor(fs)
-
-    fieldnames = [
-        'Event_ID', 'Time_s', 'Level_1_Label', 'Level_2_Group', 'Source',
-        'Event_Amplitude_uV', 'Event_Active_Onset_ms', 'Event_Active_Offset_ms', 'Event_Active_Duration_ms',
-        'Event_Clinical_Onset_ms', 'Event_Clinical_Offset_ms', 'Event_Clinical_Duration_ms', 'Extraction_Window_ms',
-        'Phases', 'Turns', 'Area_uV_ms', 'Local_Noise_uV', 'Phase_Deadband_uV', 'Turn_Threshold_uV', 'Peak_Polarity',
-        'Event_R_To_Template_Active', 'Event_R_To_Template_Full'
-    ]
-
-    unit_lookup = {u['unit_id']: u for u in units_data}
-    w_pre = int(CFG['prov_pre_ms'] * fs / 1000.0)
-    w_post = int(CFG['prov_post_ms'] * fs / 1000.0)
-
-    event_features_map = {}  # Cache for Family aggregation
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for r in master_event_table:
-            uid = r['unit_id']
-            u = unit_lookup.get(uid)
-            p = r['roi_sample_idx']
-
-            if p - w_pre >= 0 and p + w_post < len(filt_roi):
-                snip = filt_roi[p - w_pre:p + w_post]
-                ns = u.get('noise_level_uv', 15.0) if u else 15.0
-                feats, a_on, a_off = qemg.extract_event_features(snip, ns)
-
-                # Active vs Full Correlation Measurement
-                r_full = np.nan
-                r_active = np.nan
-                if u and len(u['template']) == len(snip):
-                    r_full = safe_corrcoef(snip, u['template'])
-                    act_snip = snip[a_on:a_off+1]
-                    act_temp = u['template'][a_on:a_off+1]
-                    if len(act_snip) > 3 and np.std(act_snip) > 0 and np.std(act_temp) > 0:
-                        r_active = safe_corrcoef(act_snip, act_temp)
-
-                feats['Event_R_To_Template_Active'] = f"{r_active:.3f}" if np.isfinite(
-                    r_active) else ""
-                feats['Event_R_To_Template_Full'] = f"{r_full:.3f}" if np.isfinite(
-                    r_full) else ""
-
-                # Map back to event info
-                for key in ['Event_ID', 'Time_s', 'Level_1_Label', 'Level_2_Group', 'Source']:
-                    feats[key] = r.get(key, '')
-
-                # Format floats
-                for k, v in feats.items():
-                    if isinstance(v, float) and k not in ['Event_ID', 'Level_1_Label', 'Level_2_Group', 'Source', 'Time_s']:
-                        feats[k] = f"{v:.2f}"
-
-                writer.writerow(feats)
-                event_features_map.setdefault(uid, []).append(feats)
-
-    return path, event_features_map
 
 
-def write_v20_phase1A_family_qemg_csv(output_dir, units_data, event_features_map):
-    """V2.0 Phase 1A: Family-level aggregated qEMG statistics from event measurements."""
-    path = os.path.join(output_dir, 'V2_0_Phase1A_Family_qEMG_Features.csv')
-    fieldnames = [
-        'Family_Label', 'Level_2_Group', 'N_Events',
-        'Median_Amplitude_uV', 'Amplitude_CV',
-        'Median_Active_Duration_ms', 'Active_Duration_CV',
-        'Median_Clinical_Duration_ms', 'Clinical_Duration_CV',
-        'Median_Area_uV_ms', 'Area_CV',
-        'Phase_Mode', 'Polyphasic_Fraction',
-        'Turn_Mode', 'High_Turn_Fraction', 'High_Amp_Fraction'
-    ]
-
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for u in units_data:
-            uid = u['unit_id']
-            events = event_features_map.get(uid, [])
-            if not events:
-                continue
-
-            amps = [float(e['Event_Amplitude_uV']) for e in events]
-            act_durs = [float(e['Event_Active_Duration_ms']) for e in events]
-            clin_durs = [float(e['Event_Clinical_Duration_ms'])
-                         for e in events]
-            areas = [float(e['Area_uV_ms']) for e in events]
-            phases = [int(e['Phases']) for e in events]
-            turns = [int(e['Turns']) for e in events]
-
-            def calc_cv(arr): return np.std(arr) / \
-                (np.mean(arr)+1e-9) if len(arr) > 1 else 0.0
-
-            writer.writerow({
-                'Family_Label': u['registry_id'],
-                'Level_2_Group': u.get('level_2_group', u['registry_id']),
-                'N_Events': len(events),
-                'Median_Amplitude_uV': f"{np.median(amps):.1f}",
-                'Amplitude_CV': f"{calc_cv(amps):.3f}",
-                'Median_Active_Duration_ms': f"{np.median(act_durs):.1f}",
-                'Active_Duration_CV': f"{calc_cv(act_durs):.3f}",
-                'Median_Clinical_Duration_ms': f"{np.median(clin_durs):.1f}",
-                'Clinical_Duration_CV': f"{calc_cv(clin_durs):.3f}",
-                'Median_Area_uV_ms': f"{np.median(areas):.1f}",
-                'Area_CV': f"{calc_cv(areas):.3f}",
-                'Phase_Mode': int(mode(phases, keepdims=True)[0][0]),
-                'Polyphasic_Fraction': f"{np.mean([1 if p>=5 else 0 for p in phases]):.2f}",
-                'Turn_Mode': int(mode(turns, keepdims=True)[0][0]),
-                'High_Turn_Fraction': f"{np.mean([1 if t>=4 else 0 for t in turns]):.2f}",
-                'High_Amp_Fraction': f"{np.mean([1 if a>=1000.0 else 0 for a in amps]):.2f}",
-            })
-    return path
 
 # =============================================================================
 # REUSED STABLE TIMELINE & WRITING HANDLERS FROM V1.9.5 PIPELINE BASELINE
@@ -6081,148 +3541,20 @@ def _bin_sample_bounds(bin_start_s, fs, roi_start, n_samples):
     return start_samp, end_samp, bin_start_s, bin_end_s
 
 
-def _unit_by_id(units_data):
-    return {int(u['unit_id']): u for u in units_data}
 
 
-def _label_for_assignment(u_id, units_data):
-    u_id = int(u_id)
-    if u_id == -1:
-        return 'R?'
-    u = _unit_by_id(units_data).get(u_id)
-    if u is None:
-        return f'U{u_id}' if u_id >= 0 else 'Cand'
-    return u.get('registry_id', f'U{u_id}')
 
 
-def _label_for_exact_registry(u_id, units_data):
-    return _label_for_assignment(int(u_id), units_data)
 
 
-def _unit_for_exact_registry(u_id, units_data):
-    return _unit_by_id(units_data).get(int(u_id))
 
 
-def build_rejected_event_clusters(peaks_roi, event_registry_ids, fs, roi_start, units_data):
-    rejected_indices = [i for i, uid in enumerate(
-        event_registry_ids) if int(uid) <= -100]
-    rejected_indices.sort(key=lambda idx: peaks_roi[idx])
-    gap_s = float(CFG['rejected_cluster_gap_ms']) / 1000.0
-    min_n = int(CFG['rejected_cluster_min_n'])
-    raw_clusters, current, last_t = [], [], None
-    for idx in rejected_indices:
-        t = peaks_roi[idx] / fs + roi_start
-        if last_t is None or (t - last_t) <= gap_s:
-            current.append(idx)
-        else:
-            raw_clusters.append(current)
-            current = [idx]
-        last_t = t
-    if current:
-        raw_clusters.append(current)
-    clusters, event_to_cluster, rc_num = [], {}, 1
-    for indices in raw_clusters:
-        if len(indices) < min_n:
-            continue
-        labels = [_label_for_exact_registry(
-            int(event_registry_ids[i]), units_data) for i in indices]
-        reasons = [next((x for x in units_data if int(x['unit_id']) == int(
-            event_registry_ids[i])), {}).get('veto_reason', 'Unknown') for i in indices]
-        try:
-            from collections import Counter
-            primary_reason = Counter(reasons).most_common(1)[0][0]
-        except Exception:
-            primary_reason = reasons[0] if reasons else 'Unknown'
-        t0, t1 = peaks_roi[indices[0]] / fs + \
-            roi_start, peaks_roi[indices[-1]] / fs + roi_start
-        cluster = {'cluster_id': f'RC{rc_num}', 'indices': indices, 'time_start': float(t0), 'time_end': float(
-            t1), 'display_label': f'R×{len(indices)}', 'members': labels, 'primary_reason': primary_reason}
-        clusters.append(cluster)
-        for i in indices:
-            event_to_cluster[int(i)] = cluster
-        rc_num += 1
-    return clusters, event_to_cluster
 
 
-def _plot_full_roi_timeline(ax, units_data, roi_start, roi_end, bin_start_s, cmap):
-    """Compact full-ROI timeline used inside Mode E.
-    One row is emitted per signal-derived clinical display identity; source members are not duplicated.
-    """
-    if not units_data:
-        ax.set_xlim(roi_start, roi_end)
-        ax.set_yticks([])
-        return
-    timeline = {}
-    for u in units_data:
-        if 'Stable' not in u.get('class', ''):
-            continue
-        label = _v21_group_for_level1(u.get('registry_id', '')) if CFG.get(
-            'v21_enable', False) else u.get('registry_id', '')
-        if not label:
-            continue
-        # Require moderate confidence for timeline rows.
-        conf = safe_float(u.get('confidence'), 0.0)
-        if CFG.get('v21_enable', False) and conf < CFG.get('v21_min_visible_confidence', 0.65):
-            continue
-        timeline.setdefault(label, []).extend(
-            u.get('stats', {}).get('times_s', []))
-    labels = sorted(timeline.keys(), key=_natural_registry_sort_key)
-    if not labels:
-        ax.set_xlim(roi_start, roi_end)
-        ax.set_yticks([])
-        return
-    cmap20 = plt.get_cmap('tab20')
-    for idx, lab in enumerate(labels):
-        times = sorted([float(t)
-                       for t in timeline.get(lab, []) if np.isfinite(float(t))])
-        ax.vlines(np.array(times), ymin=idx - 0.35, ymax=idx + 0.35,
-                  color=_v21_color_for_display_label(lab, cmap20), lw=1.45, alpha=0.95)
-    ax.axvspan(bin_start_s, bin_start_s + 1.0, color='#999999', alpha=0.22)
-    ax.axvline(bin_start_s, color='#C62828', lw=1.1, alpha=0.8)
-    ax.axvline(bin_start_s + 1.0, color='#C62828', lw=0.9, alpha=0.5, ls='--')
-    ax.set_xlim(roi_start, roi_end)
-    ax.set_ylim(-0.6, len(labels) - 0.4)
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels, fontsize=8)
-    ax.set_title('Full-ROI Clinical Timeline — cumulative F1/F2 rows; grey window = current bin',
-                 fontweight='bold', fontsize=10.8, pad=10)
-    ax.grid(axis='x', alpha=0.15)
 
 
-def _v22_compress_gallery_title(registry_id, family_text, morph_tag):
-    header = f"{registry_id} [{family_text}]" if family_text else registry_id
-    sub = morph_tag.replace('Polyphasic-like', 'Polyphasic')
-    sub = sub.replace('Complex/Serrated-like', 'Complex')
-    sub = sub.replace(' + High Turns', ' | HT')
-    sub = sub.replace(' + High Phases', ' | HP')
-    sub = sub.replace(' + Late Component', ' | LC')
-    if len(sub) > 35:
-        sub = sub[:32] + "..."
-    return f"{header}\n{sub}"
 
 
-def _plot_template_with_metrics_v183(ax_wave, ax_text, u_data, t_snip, col, engine, bin_center_s, unit_to_f):
-    template, metrics, stats = u_data['template'], u_data['template_metrics'], u_data['stats']
-    ax_wave.plot(t_snip, template, color=col, lw=2.55)
-    ax_wave.axvspan(t_snip[0], t_snip[u_data['onset']],
-                    color='gray', alpha=0.18)
-    ax_wave.axvspan(t_snip[u_data['offset']],
-                    t_snip[-1], color='gray', alpha=0.18)
-    ax_wave.axvline(0, color='gray', lw=0.7, ls='--', alpha=0.65)
-    ftxt = unit_to_f.get(int(u_data['unit_id']), '')
-
-    title_label = _v22_compress_gallery_title(
-        u_data['registry_id'], ftxt, u_data['morphology_tag'])
-    ax_wave.set_title(title_label, color=col,
-                      fontweight='bold', fontsize=9, pad=6)
-    ax_wave.grid(True, alpha=0.16)
-    ax_wave.tick_params(labelsize=8)
-
-    txt = f"N={u_data['n_events']} | Amp={metrics['amp_uv']:.0f}uV | Dur={metrics['dur_ms']:.1f}ms | Ph={metrics['phases']} | T={metrics['turns']}"
-
-    ax_text.axis('off')
-    ax_text.text(0.5, 0.5, txt, transform=ax_text.transAxes, ha='center', va='center',
-                 fontsize=7.5, bbox=dict(facecolor='white', alpha=0.96, edgecolor='#dddddd', pad=2.0))
 
 
 def write_v194_master_event_audit_csv(output_dir, master_event_table, roi_start, roi_end):
@@ -6241,35 +3573,6 @@ def write_v194_master_event_audit_csv(output_dir, master_event_table, roi_start,
     return path
 
 
-def append_v194_peeling_audit_to_txt(census_txt_path, peeling_audit, master_event_table):
-    with open(census_txt_path, 'a', encoding='utf-8') as f:
-        f.write('\\n\\n=======================================================\\n')
-        f.write('V2.0 CLEAN PRESENTATION + PROVENANCE AUDIT\\n')
-        f.write('=======================================================\\n')
-        f.write('--- PEELING REVIEW / RESIDUAL ATTEMPTS ---\\n')
-        if not peeling_audit:
-            f.write('None generated under the current gates.\\n')
-        else:
-            by_id = {r['event_id']: r for r in master_event_table}
-            for ar in peeling_audit:
-                f.write(
-                    f"Parent: {ar['parent_event_id']} / {ar['parent_label']} at {ar['parent_time_s']:.5f}s | Decision: {ar['decision']}\\n")
-                f.write(f"  Primary candidate: {ar['primary_label']} ({ar['primary_l2']}) | r={ar['primary_r']:.3f} | energy_red={ar['primary_energy_reduction'] * 100:.1f}% | scale={ar.get('primary_scale', np.nan):.3f} | fit_amp={ar.get('primary_fitted_amp_uv', np.nan):.1f}µV\\n")
-                if ar.get('secondary_label'):
-                    f.write(f"  Residual candidate: {ar['secondary_label']} ({ar['secondary_l2']}) | r={ar['secondary_r']:.3f} | energy_red_audit={ar['secondary_energy_reduction'] * 100:.1f}% | scale={ar.get('secondary_scale', np.nan):.3f} | fit_amp={ar.get('secondary_fitted_amp_uv', np.nan):.1f}µV | sep={ar.get('secondary_time_diff_ms', np.nan):.2f}ms\\n")
-                if ar.get('residual_failure_reasons'):
-                    f.write(
-                        f"  Residual decision reason: {ar['residual_failure_reasons']}\\n")
-                if ar.get('children'):
-                    f.write('  Displayed review markers:\\n')
-                    for child_id in ar['children']:
-                        child = by_id.get(child_id, {})
-                        f.write(
-                            f"    {child_id}: {child.get('display_label', '')} at {float(child.get('time_s', np.nan)):.5f}s | role={child.get('peel_role', '')}\\n")
-                else:
-                    f.write(
-                        '  No review marker displayed for this residual attempt.\\n')
-                f.write('\\n')
 
 
 # =============================================================================
@@ -6278,129 +3581,16 @@ def append_v194_peeling_audit_to_txt(census_txt_path, peeling_audit, master_even
 SCHEMA_VERSION = "V2_0_Phase1BM_RC2B_Final"
 
 
-def safe_int(x: Any, default: int = 0) -> int:
-    try:
-        if x is None or x == "":
-            return default
-        return int(float(x))
-    except (TypeError, ValueError):
-        return default
 
 
-def get_suppression_reason(row: Mapping[str, Any]) -> str:
-    """Supports both correct key and accidental escaped-key variants in older tables."""
-    return str(row.get("suppressed_by", row.get("suppressed\\\\_by", "Unknown")))
 
 
-def validate_display_marker_table(display_marker_table: Sequence[Mapping[str, Any]]) -> str:
-    """Validate every display-marker row, not only the first row."""
-    if not display_marker_table:
-        return "EMPTY"
-
-    required = {"display_marker_id", "event_id", "time_s", "label"}
-    bad_rows: List[str] = []
-
-    for i, row in enumerate(display_marker_table):
-        missing = sorted(required - set(row.keys()))
-        if missing:
-            bad_rows.append(f"row_{i}_missing_{'+'.join(missing)}")
-            continue
-        if not np.isfinite(safe_float(row.get("time_s"))):
-            bad_rows.append(f"row_{i}_invalid_time_s")
-
-    if bad_rows:
-        preview = ";".join(bad_rows[:10])
-        suffix = "_TRUNCATED" if len(bad_rows) > 10 else ""
-        return f"INCOMPLETE_SCHEMA:{preview}{suffix}"
-
-    return "VALID"
 
 
-def normalize_raw_region_to_roi(
-    region: Any,
-    fs: float,
-    roi_start: float,
-    coord_frame: str,
-) -> Tuple[int, int, int, int, int, int]:
-    """    
-    Accepts raw candidate regions as:    
-      - dict: {start_idx, peak_idx, end_idx}    
-      - tuple/list: (start_idx, peak_idx, end_idx)    
-      - tuple/list: (peak_idx,)    
-      - int peak_idx
-
-    Returns:    
-      start_input, peak_input, end_input, start_roi, peak_roi, end_roi    
-    """
-    if isinstance(region, Mapping):
-        if "peak_idx" not in region:
-            raise ValueError(f"Raw candidate dict lacks peak_idx: {region}")
-        p = safe_int(region.get("peak_idx"))
-        s = safe_int(region.get("start_idx", p))
-        e = safe_int(region.get("end_idx", p))
-    elif isinstance(region, (list, tuple)):
-        if len(region) == 3:
-            s, p, e = safe_int(region[0]), safe_int(
-                region[1]), safe_int(region[2])
-        elif len(region) == 1:
-            p = safe_int(region[0])
-            s, e = p, p
-        else:
-            raise ValueError(f"Invalid raw candidate region length: {region}")
-    else:
-        p = safe_int(region)
-        s, e = p, p
-
-    if e < s:
-        s, e = e, s
-
-    if coord_frame == "absolute":
-        offset = int(round(float(roi_start) * float(fs)))
-        return s, p, e, s - offset, p - offset, e - offset
-    if coord_frame == "roi":
-        return s, p, e, s, p, e
-    raise ValueError(
-        "coverage_raw_peak_index_frame must be 'roi' or 'absolute'")
 
 
-def benjamini_hochberg_fdr(p_values: Sequence[float]) -> np.ndarray:
-    """Monotonic Benjamini-Hochberg adjusted p-values."""
-    p_values = np.asarray(p_values, dtype=float)
-    if p_values.size == 0:
-        return np.asarray([], dtype=float)
-
-    p_values = np.where(np.isfinite(p_values), p_values, 1.0)
-    p_values = np.clip(p_values, 0.0, 1.0)
-    m = p_values.size
-    order = np.argsort(p_values)
-    ranked = p_values[order]
-
-    adjusted_ranked = np.empty(m, dtype=float)
-    running_min = 1.0
-    for i in range(m - 1, -1, -1):
-        rank = i + 1
-        adjusted = ranked[i] * m / rank
-        running_min = min(running_min, adjusted)
-        adjusted_ranked[i] = min(running_min, 1.0)
-
-    adjusted = np.empty(m, dtype=float)
-    adjusted[order] = adjusted_ranked
-    return adjusted
 
 
-def temporal_class_from_lag(lag_ms: float) -> str:
-    """Directional temporal class using signed lag candidate-target."""
-    if abs(lag_ms) <= 1.0:
-        return "Simultaneous"
-    if 1.0 < lag_ms <= 5.0:
-        return "Tight_Late_Dependency"
-    if 5.0 < lag_ms <= 15.0:
-        return "Weak_Late_Association"
-    if -5.0 <= lag_ms < -1.0:
-        return "Tight_Early_Dependency"
-    if -15.0 <= lag_ms < -5.0:
-        return "Weak_Early_Association"
-    return "Independent(>15ms)"
 
 
 def _fast_nearest_dist_ms(cand_times: np.ndarray, target_times: np.ndarray) -> np.ndarray:
@@ -6425,775 +3615,20 @@ def _fast_nearest_dist_ms(cand_times: np.ndarray, target_times: np.ndarray) -> n
     return np.minimum(d_left, d_right) * 1000.0
 
 
-def circular_shift_null(
-    cand_times: np.ndarray,
-    target_times: np.ndarray,
-    roi_dur_s: float,
-    n_perm: int = 1000,
-    rng: Optional[np.random.Generator] = None,
-) -> np.ndarray:
-    """Circular-shift null for median nearest absolute lag, in ms.
 
-    V2.4.5 speed patch: nearest-neighbour lookup uses binary search instead of
-    brute-force N x M list comprehensions inside every permutation.
-    """
-    rng = rng or np.random.default_rng()
-    cand_times = np.asarray(cand_times, dtype=float)
-    target_times = np.asarray(target_times, dtype=float)
 
-    if cand_times.size == 0 or target_times.size == 0 or roi_dur_s <= 0:
-        return np.asarray([], dtype=float)
 
-    out = np.empty(int(n_perm), dtype=float)
-    target_times_sorted = np.sort(target_times)
 
-    for k in range(int(n_perm)):
-        shift = rng.uniform(0.0, roi_dur_s)
-        shifted = (cand_times + shift) % roi_dur_s
-        nearest_abs = _fast_nearest_dist_ms(shifted, target_times_sorted)
-        out[k] = float(np.nanmedian(nearest_abs))
-    return out
 
 
-def block_shuffle_null(
-    cand_times: np.ndarray,
-    target_times: np.ndarray,
-    roi_dur_s: float,
-    block_size_s: float = 1.0,
-    n_perm: int = 1000,
-    rng: Optional[np.random.Generator] = None,
-) -> np.ndarray:
-    """Block-local null preserving broad time-varying recruitment density.
 
-    V2.4.5 speed patch: block boundaries are precomputed and target lookup uses
-    binary search instead of brute-force N x M distance scans.
-    """
-    rng = rng or np.random.default_rng()
-    cand_times = np.asarray(cand_times, dtype=float)
-    target_times = np.asarray(target_times, dtype=float)
 
-    if cand_times.size == 0 or target_times.size == 0 or roi_dur_s <= 0:
-        return np.asarray([], dtype=float)
 
-    block_size_s = max(float(block_size_s), 1e-6)
-    out = np.empty(int(n_perm), dtype=float)
-    target_times_sorted = np.sort(target_times)
 
-    block_starts = np.floor(cand_times / block_size_s) * block_size_s
-    block_ends = np.minimum(block_starts + block_size_s, roi_dur_s)
-    valid_blocks = block_ends > block_starts
 
-    for k in range(int(n_perm)):
-        shuffled = cand_times.copy()
-        if np.any(valid_blocks):
-            shuffled[valid_blocks] = rng.uniform(
-                block_starts[valid_blocks],
-                block_ends[valid_blocks]
-            )
-        shuffled = shuffled % roi_dur_s
-        nearest_abs = _fast_nearest_dist_ms(shuffled, target_times_sorted)
-        out[k] = float(np.nanmedian(nearest_abs))
-    return out
 
 
-def _event_feature_by_event_id(event_features_map: Any) -> Dict[str, Mapping[str, Any]]:
-    """    
-    Accepts either:    
-      - {unit_id: [event_feature_rows]}    
-      - {event_id: event_feature_row}    
-      - [event_feature_rows]    
-    Returns {Event_ID: row}.    
-    """
-    by_event: Dict[str, Mapping[str, Any]] = {}
 
-    if isinstance(event_features_map, Mapping):
-        for key, value in event_features_map.items():
-            if isinstance(value, Mapping):
-                eid = str(value.get("Event_ID", key)).strip()
-                if eid:
-                    by_event[eid] = value
-            elif isinstance(value, list):
-                for row in value:
-                    if isinstance(row, Mapping):
-                        eid = str(
-                            row.get("Event_ID", row.get("event_id", ""))).strip()
-                        if eid:
-                            by_event[eid] = row
-    elif isinstance(event_features_map, list):
-        for row in event_features_map:
-            if isinstance(row, Mapping):
-                eid = str(row.get("Event_ID", row.get("event_id", ""))).strip()
-                if eid:
-                    by_event[eid] = row
-
-    return by_event
-
-
-def discover_temporal_dependency_pairs(
-    master_event_table: Sequence[Mapping[str, Any]],
-    units_data: Sequence[Mapping[str, Any]],
-    CFG: Mapping[str, Any],
-) -> List[Dict[str, Any]]:
-    """Data-driven temporal pair discovery. No hardcoded HS/MS/PC pairs."""
-    min_events = int(CFG.get("temporal_dependency_min_events", 5))
-    max_lag_ms = float(CFG.get("temporal_dependency_max_lag_ms", 15.0))
-    min_close_fraction = float(
-        CFG.get("temporal_dependency_min_close_fraction", 0.20))
-    max_pairs = int(CFG.get("temporal_dependency_max_pairs", 100))
-
-    label_to_times: Dict[str, List[float]] = {}
-    for row in master_event_table:
-        label = str(row.get("level_1_label", "")).strip()
-        if not label or label.startswith("R"):
-            continue
-        if as_bool(row.get("is_plot_suppressed", False)):
-            # Suppressed parent events are not independent temporal evidence.
-            continue
-        t = safe_float(row.get("time_s"))
-        if np.isfinite(t):
-            label_to_times.setdefault(label, []).append(t)
-
-    label_to_times_np = {k: np.asarray(v, dtype=float)
-                         for k, v in label_to_times.items()}
-    unit_class_map = {str(u.get("registry_id", "")): str(
-        u.get("class", "")) for u in units_data}
-
-    valid_labels: List[str] = []
-    for label, times in label_to_times_np.items():
-        cls = unit_class_map.get(label, "")
-        if times.size < min_events:
-            continue
-        if (
-            "Stable" in cls
-            or "Candidate" in cls
-            or label.startswith("HS")
-            or label.startswith("MS")
-            or label.startswith("PC")
-            or label.startswith("LSR")
-        ):
-            valid_labels.append(label)
-
-    pairs: List[Dict[str, Any]] = []
-    for cand in valid_labels:
-        for target in valid_labels:
-            if cand == target:
-                continue
-            cand_times = label_to_times_np[cand]
-            target_times = label_to_times_np[target]
-            if cand_times.size < min_events or target_times.size < min_events:
-                continue
-
-            target_times_sorted = np.sort(target_times)
-            nearest_dists = _fast_nearest_dist_ms(
-                cand_times, target_times_sorted)
-            close_count = int(np.sum(nearest_dists <= max_lag_ms))
-            close_fraction = close_count / max(1, cand_times.size)
-            if close_fraction < min_close_fraction:
-                continue
-
-            score = close_fraction * np.log1p(cand_times.size)
-            pairs.append(
-                {
-                    "candidate": cand,
-                    "target": target,
-                    "hypothesis": f"Auto_{cand}_dep_{target}",
-                    "pair_source": "auto_discovered",
-                    "pretest_close_fraction": close_fraction,
-                    "candidate_n": int(cand_times.size),
-                    "target_n": int(target_times.size),
-                    "score": float(score),
-                }
-            )
-
-    pairs.sort(key=lambda r: r["score"], reverse=True)
-    return pairs[:max_pairs]
-
-
-def write_v20_phase1BM_RC2B_temporal_dependency_audit(
-    output_dir: str,
-    master_event_table: Sequence[Mapping[str, Any]],
-    event_features_map: Any,
-    roi_start: float,
-    roi_end: float,
-    CFG: Mapping[str, Any],
-    units_data: Sequence[Mapping[str, Any]],
-) -> Tuple[str, str]:
-    """Write aggregate and event-level temporal dependency audit CSVs."""
-    os.makedirs(output_dir, exist_ok=True)
-    schema_ver = str(CFG.get("schema_version", SCHEMA_VERSION))
-    roi_dur_s = float(roi_end - roi_start)
-    n_perm = int(CFG.get("temporal_dependency_null_permutations", 1000))
-    block_size_s = float(CFG.get("temporal_dependency_block_size_s", 1.0))
-    rng_seed = CFG.get("temporal_dependency_rng_seed", 12345)
-    rng = np.random.default_rng(
-        int(rng_seed) if rng_seed is not None else None)
-
-    agg_path = os.path.join(
-        output_dir, "V2_0_Phase1BM_RC2B_Temporal_Dependency_Audit.csv")
-    event_path = os.path.join(
-        output_dir, "V2_0_Phase1BM_RC2B_Temporal_Dependency_Events.csv")
-
-    label_to_rows: Dict[str, List[Mapping[str, Any]]] = {}
-    for row in master_event_table:
-        label = str(row.get("level_1_label", "")).strip()
-        if not label or label.startswith("R"):
-            continue
-        if as_bool(row.get("is_plot_suppressed", False)):
-            continue
-        t = safe_float(row.get("time_s"))
-        if np.isfinite(t):
-            label_to_rows.setdefault(label, []).append(row)
-
-    for rows in label_to_rows.values():
-        rows.sort(key=lambda r: safe_float(r.get("time_s"), 0.0))
-
-    event_features_by_id = _event_feature_by_event_id(event_features_map)
-    pairs = discover_temporal_dependency_pairs(
-        master_event_table, units_data, CFG)
-
-    event_fields = [
-        "Schema_Version",
-        "Hypothesis_ID",
-        "Pair_Source",
-        "Candidate_Event_ID",
-        "Candidate_Time_s",
-        "Candidate_Label",
-        "Candidate_Clinical_Amplitude_uV",
-        "Target_Label",
-        "Nearest_Target_Event_ID",
-        "Nearest_Target_Time_s",
-        "Signed_Lag_ms",
-        "Abs_Lag_ms",
-        "Temporal_Class",
-    ]
-    agg_fields = [
-        "Schema_Version",
-        "Hypothesis_ID",
-        "Pair_Source",
-        "Candidate_Label",
-        "Target_Label",
-        "N_Candidates",
-        "N_Targets",
-        "Median_Signed_Lag_ms",
-        "Signed_Lag_IQR_ms",
-        "Median_Observed_Abs_Lag_ms",
-        "Fraction_Candidate_After_Target",
-        "Fraction_Candidate_Before_Target",
-        "Dominant_Temporal_Direction",
-        "Fraction_Within_1ms",
-        "Fraction_Within_5ms",
-        "Fraction_Within_15ms",
-        "Circular_Null_Median_Abs_Lag_ms",
-        "Circular_Null_TighterOrEqual_p_value",
-        "Block_Size_s",
-        "Block_Null_Median_Abs_Lag_ms",
-        "Block_Null_TighterOrEqual_p_value",
-        "Raw_p_rank",
-        "N_Hypotheses_Tested",
-        "FDR_Adjusted_p_value",
-        "Statistical_Conclusion",
-        "Null_Test_Alternative",
-    ]
-
-    aggregate_rows: List[Dict[str, Any]] = []
-
-    with open(event_path, "w", newline="", encoding="utf-8") as f_event:
-        event_writer = csv.DictWriter(
-            f_event, fieldnames=event_fields, extrasaction="ignore")
-        event_writer.writeheader()
-
-        for pair in pairs:
-            cand = pair["candidate"]
-            target = pair["target"]
-            cand_rows = label_to_rows.get(cand, [])
-            target_rows = label_to_rows.get(target, [])
-            if not cand_rows or not target_rows:
-                continue
-
-            cand_times = np.asarray(
-                [safe_float(r.get("time_s")) - roi_start for r in cand_rows], dtype=float)
-            target_times = np.asarray(
-                [safe_float(r.get("time_s")) - roi_start for r in target_rows], dtype=float)
-            if cand_times.size == 0 or target_times.size == 0:
-                continue
-
-            signed_lags: List[float] = []
-            abs_lags: List[float] = []
-
-            for idx, cand_row in enumerate(cand_rows):
-                c_time = cand_times[idx]
-                diffs = (c_time - target_times) * 1000.0
-                nearest_idx = int(np.argmin(np.abs(diffs)))
-                signed_lag = float(diffs[nearest_idx])
-                abs_lag = abs(signed_lag)
-                signed_lags.append(signed_lag)
-                abs_lags.append(abs_lag)
-
-                cand_event_id = str(cand_row.get("event_id", ""))
-                qrow = event_features_by_id.get(cand_event_id, {})
-                amp = qrow.get("Clinical_Amplitude_uV", qrow.get(
-                    "Event_Amplitude_uV", "MISSING"))
-
-                event_writer.writerow(
-                    {
-                        "Schema_Version": schema_ver,
-                        "Hypothesis_ID": pair["hypothesis"],
-                        "Pair_Source": pair.get("pair_source", "auto_discovered"),
-                        "Candidate_Event_ID": cand_event_id,
-                        "Candidate_Time_s": f"{c_time + roi_start:.5f}",
-                        "Candidate_Label": cand,
-                        "Candidate_Clinical_Amplitude_uV": amp,
-                        "Target_Label": target,
-                        "Nearest_Target_Event_ID": target_rows[nearest_idx].get("event_id", ""),
-                        "Nearest_Target_Time_s": f"{target_times[nearest_idx] + roi_start:.5f}",
-                        "Signed_Lag_ms": f"{signed_lag:.3f}",
-                        "Abs_Lag_ms": f"{abs_lag:.3f}",
-                        "Temporal_Class": temporal_class_from_lag(signed_lag),
-                    }
-                )
-
-            signed_arr = np.asarray(signed_lags, dtype=float)
-            abs_arr = np.asarray(abs_lags, dtype=float)
-            observed_median_abs = float(np.median(abs_arr))
-
-            circ_null = circular_shift_null(
-                cand_times, target_times, roi_dur_s, n_perm=n_perm, rng=rng)
-            block_null = block_shuffle_null(
-                cand_times,
-                target_times,
-                roi_dur_s,
-                block_size_s=block_size_s,
-                n_perm=n_perm,
-                rng=rng,
-            )
-            circ_p = float(np.mean(circ_null <= observed_median_abs)
-                           ) if circ_null.size else 1.0
-            block_p = float(
-                np.mean(block_null <= observed_median_abs)) if block_null.size else 1.0
-
-            frac_after = float(np.mean(signed_arr > 1.0))
-            frac_before = float(np.mean(signed_arr < -1.0))
-            if frac_after >= 0.70:
-                direction = "Candidate_After_Target"
-            elif frac_before >= 0.70:
-                direction = "Candidate_Before_Target"
-            else:
-                direction = "Mixed"
-
-            aggregate_rows.append(
-                {
-                    "Schema_Version": schema_ver,
-                    "Hypothesis_ID": pair["hypothesis"],
-                    "Pair_Source": pair.get("pair_source", "auto_discovered"),
-                    "Candidate_Label": cand,
-                    "Target_Label": target,
-                    "N_Candidates": int(cand_times.size),
-                    "N_Targets": int(target_times.size),
-                    "Median_Signed_Lag_ms": float(np.median(signed_arr)),
-                    "Signed_Lag_IQR_ms": float(np.percentile(signed_arr, 75) - np.percentile(signed_arr, 25)),
-                    "Median_Observed_Abs_Lag_ms": observed_median_abs,
-                    "Fraction_Candidate_After_Target": frac_after,
-                    "Fraction_Candidate_Before_Target": frac_before,
-                    "Dominant_Temporal_Direction": direction,
-                    "Fraction_Within_1ms": float(np.mean(abs_arr <= 1.0)),
-                    "Fraction_Within_5ms": float(np.mean(abs_arr <= 5.0)),
-                    "Fraction_Within_15ms": float(np.mean(abs_arr <= 15.0)),
-                    "Circular_Null_Median_Abs_Lag_ms": float(np.median(circ_null)) if circ_null.size else np.nan,
-                    "Circular_Null_TighterOrEqual_p_value": circ_p,
-                    "Block_Size_s": block_size_s,
-                    "Block_Null_Median_Abs_Lag_ms": float(np.median(block_null)) if block_null.size else np.nan,
-                    "Block_Null_TighterOrEqual_p_value": block_p,
-                    "Null_Test_Alternative": "observed_lag_tighter_than_null",
-                }
-            )
-
-    if aggregate_rows:
-        pvals = [safe_float(r.get("Block_Null_TighterOrEqual_p_value"), 1.0)
-                 for r in aggregate_rows]
-        fdr_values = benjamini_hochberg_fdr(pvals)
-        order = np.argsort(np.asarray(pvals, dtype=float))
-        ranks = np.empty(len(pvals), dtype=int)
-        for rank, idx in enumerate(order, start=1):
-            ranks[idx] = rank
-
-        for i, row in enumerate(aggregate_rows):
-            row["Raw_p_rank"] = int(ranks[i])
-            row["N_Hypotheses_Tested"] = len(aggregate_rows)
-            row["FDR_Adjusted_p_value"] = float(fdr_values[i])
-            fdr = float(fdr_values[i])
-            frac15 = float(row.get("Fraction_Within_15ms", 0.0))
-            if fdr < 0.01 and frac15 > 0.75:
-                conclusion = "Strong_Temporal_Dependency_Evidence"
-            elif fdr < 0.05 and frac15 > 0.50:
-                conclusion = "Weak_Temporal_Dependency_Evidence"
-            else:
-                conclusion = "No_Temporal_Dependency_Evidence"
-            row["Statistical_Conclusion"] = conclusion
-
-    with open(agg_path, "w", newline="", encoding="utf-8") as f_agg:
-        writer = csv.DictWriter(
-            f_agg, fieldnames=agg_fields, extrasaction="ignore")
-        writer.writeheader()
-        for row in aggregate_rows:
-            out = {}
-            for key in agg_fields:
-                value = row.get(key, "")
-                if isinstance(value, float):
-                    out[key] = "" if not np.isfinite(value) else f"{value:.5f}"
-                else:
-                    out[key] = value
-            writer.writerow(out)
-
-    return agg_path, event_path
-
-
-def _display_marker_contract_rows(display_marker_table: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
-    """Only rows with the minimum fields needed for matching are used in display mapping."""
-    valid = []
-    for row in display_marker_table:
-        if {"display_marker_id", "event_id", "time_s", "label"}.issubset(row.keys()):
-            if np.isfinite(safe_float(row.get("time_s"))):
-                valid.append(row)
-    return valid
-
-
-def write_v20_phase1BM_RC2B_final_coverage_audit(
-    output_dir: str,
-    raw_candidate_regions: Sequence[Any],
-    master_event_table: Sequence[Mapping[str, Any]],
-    display_marker_table: Sequence[Mapping[str, Any]],
-    fs: float,
-    roi_start: float,
-    CFG: Mapping[str, Any],
-    roi_len_samples: Optional[int] = None,
-) -> str:
-    """Full 3-pass coverage audit: raw candidates, master events, display artifacts."""
-    os.makedirs(output_dir, exist_ok=True)
-    schema_ver = str(CFG.get("schema_version", SCHEMA_VERSION))
-    coord_frame = str(CFG.get("coverage_raw_peak_index_frame", "roi"))
-    match_tol_ms = float(CFG.get("coverage_event_match_tolerance_ms", 3.0))
-
-    if roi_len_samples is None:
-        roi_start_cfg = safe_float(
-            CFG.get("roi_start_s", roi_start), roi_start)
-        roi_end_cfg = safe_float(CFG.get("roi_end_s", np.nan), np.nan)
-        if np.isfinite(roi_end_cfg) and roi_end_cfg > roi_start_cfg:
-            roi_len_samples = int(round((roi_end_cfg - roi_start_cfg) * fs))
-
-    path = os.path.join(output_dir, "V2_0_Phase1BM_RC2B_Coverage_Audit.csv")
-    fieldnames = [
-        "Schema_Version",
-        "Audit_Layer",
-        "Display_Schema_Status",
-        "Candidate_ID",
-        "Candidate_Type",
-        "Bin_Start",
-        "Bin_End",
-        "Candidate_Time_s",
-        "Raw_Start_Idx_Input",
-        "Raw_Peak_Idx_Input",
-        "Raw_End_Idx_Input",
-        "Raw_Start_Idx_ROI",
-        "Raw_Peak_Idx_ROI",
-        "Raw_End_Idx_ROI",
-        "Coordinate_Frame",
-        "Match_Tolerance_ms",
-        "Raw_Duration_ms",
-        "Extracted_Event_ID",
-        "Event_Assigned_Label",
-        "Distance_Raw_to_Event_ms",
-        "Display_Marker_ID",
-        "Distance_Event_to_Marker_ms",
-        "Final_Displayed_Label",
-        "Coverage_Status",
-        "Coverage_Failure_Type",
-        "Hidden_Reason",
-        "Suppression_Reason",
-    ]
-
-    display_schema_status = validate_display_marker_table(display_marker_table)
-    valid_display_rows = _display_marker_contract_rows(display_marker_table)
-
-    ext_events = {
-        safe_int(row.get("roi_sample_idx")): row
-        for row in master_event_table
-        if row.get("roi_sample_idx") is not None
-    }
-    ext_indices = np.asarray(list(ext_events.keys()), dtype=int)
-
-    master_event_id_set = {
-        str(row.get("event_id", "")).strip()
-        for row in master_event_table
-        if str(row.get("event_id", "")).strip()
-    }
-
-    disp_by_id = {
-        str(row.get("event_id", "")).strip(): row
-        for row in valid_display_rows
-        if str(row.get("event_id", "")).strip()
-    }
-
-    disp_by_label_time: Dict[str, List[Mapping[str, Any]]] = {}
-    for row in valid_display_rows:
-        try:
-            key = f"{row.get('label', '')}_{float(row['time_s']):.5f}"
-            disp_by_label_time.setdefault(key, []).append(row)
-        except (ValueError, TypeError):
-            continue
-
-    disp_times = np.asarray([safe_float(row.get("time_s"))
-                            for row in valid_display_rows], dtype=float)
-    disp_times = disp_times[np.isfinite(disp_times)]
-
-    master_event_ids_audited: set[str] = set()
-    display_event_ids_audited: set[str] = set()
-
-    def find_display_marker_for_event(event_row: Mapping[str, Any]) -> Tuple[Optional[Mapping[str, Any]], Optional[float], str]:
-        if display_schema_status != "VALID":
-            return None, None, "display_schema_invalid"
-
-        e_id = str(event_row.get("event_id", "")).strip()
-        e_time = safe_float(event_row.get("time_s"), np.nan)
-        label = str(event_row.get("display_label",
-                    event_row.get("level_1_label", "")))
-
-        if e_id and e_id in disp_by_id:
-            dm = disp_by_id[e_id]
-            dist = abs(safe_float(dm.get("time_s"), e_time) -
-                       e_time) * 1000.0 if np.isfinite(e_time) else 0.0
-            return dm, float(dist), "event_id"
-
-        if np.isfinite(e_time):
-            key = f"{label}_{e_time:.5f}"
-            candidates = disp_by_label_time.get(key, [])
-            if candidates:
-                dm = min(candidates, key=lambda x: abs(
-                    safe_float(x.get("time_s"), e_time) - e_time))
-                dist = abs(safe_float(dm.get("time_s"),
-                           e_time) - e_time) * 1000.0
-                return dm, float(dist), "label_time"
-
-        if np.isfinite(e_time) and disp_times.size > 0:
-            diffs = np.abs(disp_times - e_time) * 1000.0
-            nearest_arg = int(np.argmin(diffs))
-            if float(diffs[nearest_arg]) <= match_tol_ms:
-                return valid_display_rows[nearest_arg], float(diffs[nearest_arg]), "time_only"
-
-        return None, None, "none"
-
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(
-            f, fieldnames=fieldnames, extrasaction="ignore")
-        writer.writeheader()
-
-        # PASS 1: raw candidate region -> extracted event -> display marker.
-        for region in raw_candidate_regions:
-            s_in, p_in, e_in, s_roi, p_roi, e_roi = normalize_raw_region_to_roi(
-                region, fs, roi_start, coord_frame)
-            raw_dur_ms = (e_roi - s_roi + 1) * (1000.0 / fs)
-            t_s = roi_start + (p_roi / fs)
-            b0 = float(np.floor(t_s)) if np.isfinite(t_s) else np.nan
-
-            base_row = {
-                "Schema_Version": schema_ver,
-                "Audit_Layer": "1_Raw_To_Display",
-                "Display_Schema_Status": display_schema_status,
-                "Candidate_ID": f"RAW_{p_in}",
-                "Candidate_Type": "Raw_TKEO_Region",
-                "Bin_Start": "" if not np.isfinite(b0) else f"{b0:.1f}",
-                "Bin_End": "" if not np.isfinite(b0) else f"{b0 + 1.0:.1f}",
-                "Candidate_Time_s": f"{t_s:.5f}",
-                "Raw_Start_Idx_Input": s_in,
-                "Raw_Peak_Idx_Input": p_in,
-                "Raw_End_Idx_Input": e_in,
-                "Raw_Start_Idx_ROI": s_roi,
-                "Raw_Peak_Idx_ROI": p_roi,
-                "Raw_End_Idx_ROI": e_roi,
-                "Coordinate_Frame": coord_frame,
-                "Match_Tolerance_ms": f"{match_tol_ms:.2f}",
-                "Raw_Duration_ms": f"{raw_dur_ms:.3f}",
-            }
-
-            if raw_dur_ms <= 0:
-                base_row["Coverage_Status"] = "RAW_REGION_INVALID"
-                base_row["Coverage_Failure_Type"] = "NonPositive_Raw_Duration"
-                writer.writerow(base_row)
-                continue
-
-            if roi_len_samples is not None and (p_roi < 0 or p_roi >= roi_len_samples):
-                base_row["Coverage_Status"] = "RAW_CANDIDATE_OUTSIDE_ROI"
-                base_row["Coverage_Failure_Type"] = "Coordinate_Frame_Out_Of_ROI"
-                writer.writerow(base_row)
-                continue
-
-            nearest_idx = None
-            nearest_dist = np.inf
-            if ext_indices.size > 0:
-                diffs = np.abs(ext_indices - p_roi) / fs * 1000.0
-                nearest_arg = int(np.argmin(diffs))
-                nearest_dist = float(diffs[nearest_arg])
-                nearest_idx = int(ext_indices[nearest_arg])
-
-            if nearest_idx is not None and nearest_dist <= match_tol_ms and nearest_idx in ext_events:
-                event_row = ext_events[nearest_idx]
-                e_id = str(event_row.get("event_id", "")).strip()
-                base_row["Extracted_Event_ID"] = e_id
-                base_row["Event_Assigned_Label"] = event_row.get(
-                    "level_1_label", "")
-                base_row["Distance_Raw_to_Event_ms"] = f"{nearest_dist:.3f}"
-                master_event_ids_audited.add(e_id)
-
-                dm, dm_dist, _method = find_display_marker_for_event(event_row)
-                if dm is not None:
-                    base_row["Display_Marker_ID"] = dm.get(
-                        "display_marker_id", "")
-                    base_row[
-                        "Distance_Event_to_Marker_ms"] = "" if dm_dist is None else f"{dm_dist:.3f}"
-                    base_row["Final_Displayed_Label"] = dm.get("label", "")
-                    base_row["Coverage_Status"] = "DISPLAYED"
-                    base_row["Coverage_Failure_Type"] = "None"
-                    display_event_ids_audited.add(e_id)
-                else:
-                    base_row["Display_Marker_ID"] = "None"
-                    base_row["Distance_Event_to_Marker_ms"] = "N/A"
-                    base_row["Final_Displayed_Label"] = "None"
-                    if display_schema_status != "VALID":
-                        base_row["Coverage_Status"] = "DISPLAY_AUDIT_DEGRADED"
-                        base_row["Coverage_Failure_Type"] = f"Display_Marker_Table_{display_schema_status}"
-                    elif as_bool(event_row.get("is_plot_suppressed")):
-                        base_row["Coverage_Status"] = "EXTRACTED_BUT_SUPPRESSED"
-                        base_row["Suppression_Reason"] = get_suppression_reason(
-                            event_row)
-                        base_row["Coverage_Failure_Type"] = "Valid_UI_Suppression"
-                    elif not as_bool(event_row.get("display_default", True)):
-                        base_row["Coverage_Status"] = "EXTRACTED_BUT_HIDDEN_SALIENCE"
-                        base_row["Hidden_Reason"] = "Filtered_By_Display_Salience"
-                        base_row["Coverage_Failure_Type"] = "Valid_UI_Filter"
-                    else:
-                        base_row["Coverage_Status"] = "EVENT_WITHOUT_DISPLAY_DECISION"
-                        base_row["Coverage_Failure_Type"] = "State_Propagation_Failure"
-            else:
-                base_row["Extracted_Event_ID"] = "None"
-                base_row["Event_Assigned_Label"] = "None"
-                base_row["Distance_Raw_to_Event_ms"] = "N/A" if not np.isfinite(
-                    nearest_dist) else f"{nearest_dist:.3f}"
-                base_row["Display_Marker_ID"] = "None"
-                base_row["Distance_Event_to_Marker_ms"] = "N/A"
-                base_row["Final_Displayed_Label"] = "None"
-                base_row["Coverage_Status"] = "RAW_CANDIDATE_NOT_EXTRACTED"
-                base_row["Coverage_Failure_Type"] = "Silent_Math_Drop"
-            writer.writerow(base_row)
-
-        # PASS 2: every master event must have a display decision.
-        for event_row in master_event_table:
-            e_id = str(event_row.get("event_id", "")).strip()
-            if not e_id or e_id in master_event_ids_audited:
-                continue
-            t_s = safe_float(event_row.get("time_s"), np.nan)
-            b0 = float(np.floor(t_s)) if np.isfinite(t_s) else np.nan
-            row = {
-                "Schema_Version": schema_ver,
-                "Audit_Layer": "2_Event_To_Display",
-                "Display_Schema_Status": display_schema_status,
-                "Candidate_ID": f"EVT_{e_id}",
-                "Candidate_Type": event_row.get("source", "Unknown"),
-                "Bin_Start": "" if not np.isfinite(b0) else f"{b0:.1f}",
-                "Bin_End": "" if not np.isfinite(b0) else f"{b0 + 1.0:.1f}",
-                "Candidate_Time_s": "" if not np.isfinite(t_s) else f"{t_s:.5f}",
-                "Match_Tolerance_ms": f"{match_tol_ms:.2f}",
-                "Extracted_Event_ID": e_id,
-                "Event_Assigned_Label": event_row.get("level_1_label", ""),
-            }
-
-            dm, dm_dist, _method = find_display_marker_for_event(event_row)
-            if dm is not None:
-                row["Display_Marker_ID"] = dm.get("display_marker_id", "")
-                row["Distance_Event_to_Marker_ms"] = "" if dm_dist is None else f"{dm_dist:.3f}"
-                row["Final_Displayed_Label"] = dm.get("label", "")
-                row["Coverage_Status"] = "EVENT_DISPLAYED"
-                row["Coverage_Failure_Type"] = "None"
-                display_event_ids_audited.add(e_id)
-            else:
-                row["Display_Marker_ID"] = "None"
-                row["Distance_Event_to_Marker_ms"] = "N/A"
-                row["Final_Displayed_Label"] = "None"
-                if display_schema_status != "VALID":
-                    row["Coverage_Status"] = "DISPLAY_AUDIT_DEGRADED"
-                    row["Coverage_Failure_Type"] = f"Display_Marker_Table_{display_schema_status}"
-                elif as_bool(event_row.get("is_plot_suppressed")):
-                    row["Coverage_Status"] = "EVENT_SUPPRESSED_WITH_REASON"
-                    row["Suppression_Reason"] = get_suppression_reason(
-                        event_row)
-                    row["Coverage_Failure_Type"] = "Valid_UI_Suppression"
-                elif not as_bool(event_row.get("display_default", True)):
-                    row["Coverage_Status"] = "EVENT_HIDDEN_WITH_REASON"
-                    row["Hidden_Reason"] = "Filtered_By_Display_Salience"
-                    row["Coverage_Failure_Type"] = "Valid_UI_Filter"
-                else:
-                    row["Coverage_Status"] = "EVENT_WITHOUT_DISPLAY_DECISION"
-                    row["Coverage_Failure_Type"] = "State_Propagation_Failure"
-            writer.writerow(row)
-
-        # PASS 3: every display marker must point to a valid master event.
-        for dm in display_marker_table:
-            dm_marker_id = str(dm.get("display_marker_id", "")).strip()
-            dm_event_id = str(dm.get("event_id", "")).strip()
-            row = {
-                "Schema_Version": schema_ver,
-                "Audit_Layer": "3_Display_Artifact",
-                "Display_Schema_Status": display_schema_status,
-                "Candidate_ID": f"DM_{dm_marker_id or 'NO_ID'}",
-                "Candidate_Type": "Display_Marker",
-                "Display_Marker_ID": dm_marker_id,
-                "Final_Displayed_Label": dm.get("label", ""),
-            }
-            if display_schema_status != "VALID":
-                row["Coverage_Status"] = "DISPLAY_AUDIT_DEGRADED"
-                row["Coverage_Failure_Type"] = f"Display_Marker_Table_{display_schema_status}"
-                writer.writerow(row)
-                continue
-            if not dm_event_id:
-                row["Coverage_Status"] = "DISPLAY_MARKER_WITHOUT_EVENT_ID"
-                row["Coverage_Failure_Type"] = "Display_Marker_Lacks_Event_Link"
-                writer.writerow(row)
-                continue
-            if dm_event_id not in master_event_id_set:
-                row["Coverage_Status"] = "DISPLAY_MARKER_WITH_INVALID_EVENT_ID"
-                row["Coverage_Failure_Type"] = "UI_State_Corruption"
-                writer.writerow(row)
-                continue
-            if dm_event_id not in display_event_ids_audited:
-                row["Coverage_Status"] = "DISPLAY_MARKER_VALID_ID_BUT_UNAUDITED"
-                row["Coverage_Failure_Type"] = "Coverage_Indexing_Gap"
-                writer.writerow(row)
-
-    return path
-
-
-def update_override_status_from_evidence(
-    override_record: Dict[str, Any],
-    temporal_result: Mapping[str, Any],
-    morphology_result: Mapping[str, Any],
-    doctor_confirmed: bool = False,
-) -> Dict[str, Any]:
-    """Temporal dependency alone cannot confirm a clinical family override."""
-    temporal_supported = temporal_result.get("Statistical_Conclusion") in {
-        "Strong_Temporal_Dependency_Evidence",
-        "Weak_Temporal_Dependency_Evidence",
-    }
-    morphology_supported = as_bool(
-        morphology_result.get("Morphology_Compatible", False))
-
-    if doctor_confirmed and temporal_supported and morphology_supported:
-        override_record["status"] = "confirmed_by_doctor_and_qEMG"
-    elif temporal_supported and morphology_supported:
-        override_record["status"] = "review_supported_by_temporal_and_morphology"
-    elif temporal_supported:
-        override_record["status"] = "review_supported_by_temporal_dependency_only"
-    else:
-        override_record["status"] = "suspended"
-
-    return override_record
 
 # =============================================================================
 # V2.0-RC4 LITERATURE-INFORMED CLINICAL EVIDENCE SCORING ENGINES
@@ -7206,824 +3641,84 @@ def update_override_status_from_evidence(
 # =========================================================================
 
 
-def _rc4_df(x):
-    """Normalise list-of-dicts or DataFrame into DataFrame."""
-    if isinstance(x, pd.DataFrame):
-        return x.copy()
-    if isinstance(x, list):
-        return pd.DataFrame(x)
-    return pd.DataFrame()
 
 
-def _rc4_s(x):
-    if x is None:
-        return ""
-    if isinstance(x, float) and np.isnan(x):
-        return ""
-    return str(x).strip()
 
 
-def _rc4_i(x, default=0):
-    try:
-        return int(float(x))
-    except (TypeError, ValueError):
-        return default
 
 
-def _rc4_pick(row, keys, default=""):
-    """Pick first available value from row using flexible schema."""
-    for k in keys:
-        if k in row and _rc4_s(row[k]) != "":
-            return row[k]
-    return default
 
 
-def _rc4_ratio_score(value, low, high):
-    """Score = 1 inside [low, high], tapers outside."""
-    value = safe_float(value)
-    if not np.isfinite(value) or value <= 0:
-        return 0.0
-    if low <= value <= high:
-        return 1.0
-    if value < low:
-        return max(0.0, value / low)
-    return max(0.0, high / value)
 
 
-def _rc4_linear_score(value, floor, ceiling):
-    """Maps value from floor..ceiling to 0..1."""
-    value = safe_float(value)
-    if not np.isfinite(value):
-        return 0.0
-    if value <= floor:
-        return 0.0
-    if value >= ceiling:
-        return 1.0
-    return (value - floor) / (ceiling - floor)
 
 
-def _rc4_binary_score(condition):
-    return 1.0 if bool(condition) else 0.0
 
 
-def _rc4_band(score, high, moderate):
-    score = safe_float(score, 0.0)
-    if score >= high:
-        return "High"
-    if score >= moderate:
-        return "Moderate"
-    return "Low"
 
 
-def _rc4_clean_label(label):
-    """Remove presentation suffixes. Keeps original family identity clean."""
-    s = _rc4_s(label)
-    if not s:
-        return ""
-    s = s.replace("-review", "").replace("_review", "")
-    s = s.replace("*", "").replace("?", "").replace("†",
-                                                    "").replace("v", "").replace("V", "")
-    return s.strip()
 
 
-def _rc4_family_features_from_csv(path):
-    """Loads family qEMG features into label-indexed dict."""
-    if not pd:
-        return {}
-    if not path or not os.path.exists(path):
-        return {}
-    try:
-        df = pd.read_csv(path)
-    except Exception:
-        return {}
-
-    out = {}
-    for _, row in df.iterrows():
-        label = _rc4_s(_rc4_pick(row, [
-            "Family_Label", "Unit_ID", "Registry_ID", "Level_1_Label", "Label",
-        ]))
-        if not label:
-            continue
-        label = _rc4_clean_label(label)
-        out[label] = {
-            "label": label,
-            "n_events": safe_float(_rc4_pick(row, ["N_Events", "N", "Event_Count"], 0.0)),
-            "amp_uv": safe_float(_rc4_pick(row, [
-                "Median_Clinical_Amplitude_uV", "Median_Amplitude_uV", "Clinical_Amplitude_uV",
-                "Median_Amp_uV", "Amplitude_uV",
-            ], np.nan)),
-            "duration_ms": safe_float(_rc4_pick(row, [
-                "Median_Clinical_Duration_ms", "Median_Active_Duration_ms", "Clinical_Duration_ms",
-                "Median_Duration_ms", "Duration_ms",
-            ], np.nan)),
-            "phases": safe_float(_rc4_pick(row, [
-                "Clinical_Phase_Mode", "Phase_Mode", "Median_Phases", "Phases",
-            ], np.nan)),
-            "turns": safe_float(_rc4_pick(row, [
-                "Clinical_Turn_Mode", "Turn_Mode", "Median_Turns", "Turns",
-            ], np.nan)),
-            "late_frac": safe_float(_rc4_pick(row, [
-                "Late_Component_Fraction", "Late_Area_Ratio", "Median_Late_Area_Ratio",
-            ], 0.0)),
-            "boundary_clipped_fraction": safe_float(_rc4_pick(row, [
-                "Boundary_Clipped_Fraction", "BoundaryClip_Fraction",
-            ], 0.0)),
-            "amp_cv": safe_float(_rc4_pick(row, [
-                "Clinical_Amplitude_CV", "Amplitude_CV", "Amp_CV",
-            ], np.nan)),
-            "duration_cv": safe_float(_rc4_pick(row, [
-                "Clinical_Duration_CV", "Active_Duration_CV", "Duration_CV",
-            ], np.nan)),
-        }
-    return out
 
 
-def _rc4_event_df_from_master(master_event_table):
-    """Normalise the master event table into the canonical RC4 event schema.
-
-    This replaces repeated fallback loops with one mapping table while preserving
-    the exact previous behaviour: if a canonical column already exists, it is
-    left untouched; otherwise the first available fallback column is copied.
-    """
-    if not pd:
-        return {}
-
-    df = _rc4_df(master_event_table)
-    if df is None or df.empty:
-        return {}
-
-    mappings = {
-        "event_id": ["Event_ID", "Master_Event_ID", "Extracted_Event_ID"],
-        "time_s": ["Time_s", "Event_Time_s", "Peak_Time_s", "Absolute_Time_s"],
-        "level_1_label": ["Level_1_Label", "Family_Label", "Original_Level_1_Label", "Label"],
-        "presentation_label": ["Presentation_Label", "RC3B_Plot_Label", "Display_Label", "Plot_Label"],
-    }
-
-    for target, fallbacks in mappings.items():
-        if target in df.columns:
-            continue
-        match = next((col for col in fallbacks if col in df.columns), None)
-        if match is not None:
-            df[target] = df[match]
-
-    return df
 
 
-def _rc4_load_cross_template_audit(path):
-    if not pd:
-        return {}
-    if not path or not os.path.exists(path):
-        return {} if not pd else pd.DataFrame()
-    try:
-        return pd.read_csv(path)
-    except Exception:
-        return {} if not pd else pd.DataFrame()
 
 
-def _rc4_extract_event_cross_rows(cross_df):
-    if cross_df is None or len(cross_df) == 0:
-        return {}
-    out = {}
-    for _, row in cross_df.iterrows():
-        event_id = _rc4_s(_rc4_pick(row, [
-            "Event_ID", "event_id", "Master_Event_ID", "Extracted_Event_ID",
-        ]))
-        if not event_id:
-            continue
-        assigned = _rc4_clean_label(_rc4_pick(row, [
-            "Assigned_Label", "Level_1_Label", "Event_Assigned_Label", "Original_Level_1_Label",
-        ]))
-        best = _rc4_clean_label(_rc4_pick(row, [
-            "Best_Template", "Best_Template_Label", "Best_Label", "Best_Match_Label", "Best_Registry_ID",
-        ]))
-        second = _rc4_clean_label(_rc4_pick(row, [
-            "Second_Template", "Second_Template_Label", "Second_Best_Template", "Second_Label", "Second_Registry_ID",
-        ]))
-        best_r = safe_float(_rc4_pick(row, [
-            "Best_R", "Best_R_Clinical", "Best_Clinical_R", "R_Clinical_BestLag",
-            "Stable_R_Clin_BestLag", "Any_R_Clin_BestLag",
-        ], np.nan))
-        second_r = safe_float(_rc4_pick(row, [
-            "Second_R", "Second_R_Clinical", "Second_Best_R", "Second_Clinical_R",
-        ], np.nan))
-        margin = safe_float(_rc4_pick(row, [
-            "Clinical_Margin", "Stable_Margin", "Any_Margin", "Best_Second_Margin", "Margin",
-        ], np.nan))
-        if not np.isfinite(margin) and np.isfinite(best_r) and np.isfinite(second_r):
-            margin = best_r - second_r
-        best_lag = safe_float(_rc4_pick(row, [
-            "BestLag_ms", "Clinical_BestLag_ms", "Core_BestLag_ms", "Lag_Clinical_BestLag_ms",
-        ], np.nan))
-        out[event_id] = {
-            "event_id": event_id, "assigned": assigned, "best": best, "second": second,
-            "best_r": best_r, "second_r": second_r, "margin": margin, "best_lag_ms": best_lag,
-            "raw": dict(row),
-        }
-    return out
 
 # =========================================================================
 # RC4 ENGINE 1 — IDENTITY GROUPING SCORE
 # =========================================================================
 
 
-def _rc4_group_feature(group, group_seeds, family_features):
-    """Aggregates feature representation for a clinical group using seed labels."""
-    seeds = [_rc4_clean_label(x) for x in group_seeds.get(group, [])]
-    feats = [family_features[s] for s in seeds if s in family_features]
-    if not feats:
-        return None
-
-    def med(key, default=np.nan):
-        vals = [safe_float(f.get(key), np.nan) for f in feats]
-        vals = [v for v in vals if np.isfinite(v)]
-        return float(np.median(vals)) if vals else default
-    return {
-        "label": group,
-        "seed_labels": ";".join(seeds),
-        "n_events": sum(safe_float(f.get("n_events"), 0.0) for f in feats),
-        "amp_uv": med("amp_uv"),
-        "duration_ms": med("duration_ms"),
-        "phases": med("phases"),
-        "turns": med("turns"),
-        "late_frac": med("late_frac", 0.0),
-    }
 
 
-def _rc4_is_poly_or_complex(feat, cfg):
-    phases = safe_float(feat.get("phases"), 0.0)
-    turns = safe_float(feat.get("turns"), 0.0)
-    return (
-        phases >= cfg.get("rc4_poly_phase_min", 5)
-        or turns >= cfg.get("rc4_complex_turn_min", 6)
-    )
 
 
-def _rc4_identity_core_r_floor(source_feat, target_feat, cfg):
-    if _rc4_is_poly_or_complex(source_feat, cfg) or _rc4_is_poly_or_complex(target_feat, cfg):
-        return float(cfg.get("rc4_identity_polyphasic_core_r_floor", 0.68))
-    return float(cfg.get("rc4_identity_simple_core_r_floor", 0.72))
 
 
-def _rc4_event_support_for_group(source_label, target_group, target_seeds, event_df, cross_event_map):
-    """For source events, how often does best template belong to target group seeds?"""
-    if event_df is None or len(event_df) == 0 or "level_1_label" not in event_df.columns:
-        return 0.0, 0, 0
-    source_label = _rc4_clean_label(source_label)
-    target_seed_set = set(_rc4_clean_label(x) for x in target_seeds)
-    rows = event_df[event_df["level_1_label"].astype(
-        str).map(_rc4_clean_label) == source_label]
-    n_total = len(rows)
-    if n_total == 0:
-        return 0.0, 0, 0
-    n_support = 0
-    for _, r in rows.iterrows():
-        e_id = _rc4_s(r.get("event_id", ""))
-        ce = cross_event_map.get(e_id)
-        if ce and _rc4_clean_label(ce.get("best")) in target_seed_set:
-            n_support += 1
-    return n_support / max(1, n_total), n_support, n_total
 
 
-def _rc4_best_r_to_target_group(source_label, target_group, target_seeds, event_df, cross_event_map):
-    """Estimates source->target group similarity using event-level cross-template rows."""
-    source_label = _rc4_clean_label(source_label)
-    target_seed_set = set(_rc4_clean_label(x) for x in target_seeds)
-    if event_df is None or len(event_df) == 0 or "level_1_label" not in event_df.columns:
-        return np.nan, np.nan, 0
-    rows = event_df[event_df["level_1_label"].astype(
-        str).map(_rc4_clean_label) == source_label]
-    r_vals = []
-    lag_vals = []
-    for _, r in rows.iterrows():
-        e_id = _rc4_s(r.get("event_id", ""))
-        ce = cross_event_map.get(e_id)
-        if not ce:
-            continue
-        best = _rc4_clean_label(ce.get("best"))
-        if best in target_seed_set:
-            br = safe_float(ce.get("best_r"))
-            if np.isfinite(br):
-                r_vals.append(br)
-            lag = safe_float(ce.get("best_lag_ms"))
-            if np.isfinite(lag):
-                lag_vals.append(abs(lag))
-    if not r_vals:
-        return np.nan, np.nan, 0
-    med_r = float(np.median(r_vals))
-    med_lag = float(np.median(lag_vals)) if lag_vals else np.nan
-    return med_r, med_lag, len(r_vals)
 
 
-def _rc4_identity_score_pair(source_label, target_group, family_features, group_features, event_df, cross_event_map, cfg):
-    """Computes identity grouping evidence score from source label -> target clinical group."""
-    source_label = _rc4_clean_label(source_label)
-    target_group = _rc4_clean_label(target_group)
-    source_feat = family_features.get(source_label)
-    target_feat = group_features.get(target_group)
-    if not source_feat or not target_feat:
-        return {
-            "Source_Label": source_label, "Target_Clinical_Group": target_group,
-            "Mandatory_Gates_Passed": False, "Failed_Gate": "Missing family/group features",
-            "Identity_Grouping_Score": 0.0, "Identity_Status": "Insufficient_Data",
-        }
-    group_seeds = cfg.get("rc4_identity_group_seeds", {})
-    target_seeds = group_seeds.get(target_group, [])
-    source_n = safe_float(source_feat.get("n_events"), 0.0)
-    if source_n < cfg.get("rc4_identity_min_source_events", 3):
-        return {
-            "Source_Label": source_label, "Target_Clinical_Group": target_group,
-            "Mandatory_Gates_Passed": False, "Failed_Gate": f"Source event count {source_n:.0f} < minimum",
-            "Identity_Grouping_Score": 0.0, "Identity_Status": "Insufficient_Data",
-        }
-    support_fraction, n_support, n_total = _rc4_event_support_for_group(
-        source_label, target_group, target_seeds, event_df, cross_event_map)
-    core_r, med_lag_ms, n_r = _rc4_best_r_to_target_group(
-        source_label, target_group, target_seeds, event_df, cross_event_map)
-    r_floor = _rc4_identity_core_r_floor(source_feat, target_feat, cfg)
-    if not np.isfinite(core_r) or core_r < r_floor:
-        return {
-            "Source_Label": source_label, "Target_Clinical_Group": target_group,
-            "Mandatory_Gates_Passed": False,
-            "Failed_Gate": f"Core_R {core_r:.3f} < floor {r_floor:.3f}" if np.isfinite(core_r) else "No core-R evidence",
-            "Identity_Grouping_Score": 0.0, "Identity_Status": "Keep_Separate",
-            "Core_R": core_r, "Event_Support_Fraction": support_fraction,
-        }
-    min_support = float(
-        cfg.get("rc4_identity_min_event_support_fraction", 0.50))
-    if support_fraction < min_support:
-        return {
-            "Source_Label": source_label, "Target_Clinical_Group": target_group,
-            "Mandatory_Gates_Passed": False,
-            "Failed_Gate": f"Event support {support_fraction:.2f} < {min_support:.2f}",
-            "Identity_Grouping_Score": 0.0, "Identity_Status": "Keep_Separate",
-            "Core_R": core_r, "Event_Support_Fraction": support_fraction,
-            "N_Supporting_Events": n_support, "N_Source_Events": n_total,
-        }
-    src_amp = safe_float(source_feat.get("amp_uv"))
-    tgt_amp = safe_float(target_feat.get("amp_uv"))
-    amp_ratio = src_amp / \
-        tgt_amp if np.isfinite(src_amp) and np.isfinite(
-            tgt_amp) and tgt_amp > 0 else np.nan
-    src_dur = safe_float(source_feat.get("duration_ms"))
-    tgt_dur = safe_float(target_feat.get("duration_ms"))
-    dur_ratio = src_dur / \
-        tgt_dur if np.isfinite(src_dur) and np.isfinite(
-            tgt_dur) and tgt_dur > 0 else np.nan
-    src_ph = safe_float(source_feat.get("phases"))
-    tgt_ph = safe_float(target_feat.get("phases"))
-    phase_diff = abs(
-        src_ph - tgt_ph) if np.isfinite(src_ph) and np.isfinite(tgt_ph) else np.nan
-    src_turn = safe_float(source_feat.get("turns"))
-    tgt_turn = safe_float(target_feat.get("turns"))
-    turn_diff = abs(
-        src_turn - tgt_turn) if np.isfinite(src_turn) and np.isfinite(tgt_turn) else np.nan
-    polarity_score = 0.0
-    polarity_status = "Not_Available_Not_Used"
-    core_shape_score = _rc4_linear_score(
-        core_r, r_floor, 0.95) * cfg.get("rc4_w_core_shape_r", 30.0)
-    event_majority_score = min(1.0, support_fraction) * \
-        cfg.get("rc4_w_event_majority", 20.0)
-    peak_timing_score = 0.0
-    if np.isfinite(med_lag_ms):
-        if med_lag_ms <= cfg.get("rc4_peak_lag_good_ms", 2.0):
-            peak_timing_score = cfg.get("rc4_w_peak_timing", 15.0)
-        elif med_lag_ms <= cfg.get("rc4_peak_lag_max_ms", 5.0):
-            peak_timing_score = (
-                (cfg.get("rc4_peak_lag_max_ms", 5.0) - med_lag_ms)
-                / max(1e-6, cfg.get("rc4_peak_lag_max_ms", 5.0) - cfg.get("rc4_peak_lag_good_ms", 2.0))
-            ) * cfg.get("rc4_w_peak_timing", 15.0)
-    duration_score = _rc4_ratio_score(dur_ratio, cfg.get("rc4_duration_ratio_min", 0.60), cfg.get(
-        "rc4_duration_ratio_max", 1.60)) * cfg.get("rc4_w_duration", 8.0)
-    phase_score = 0.0
-    if np.isfinite(phase_diff):
-        phase_score = max(0.0, 1.0 - phase_diff / max(1.0,
-                          cfg.get("rc4_phase_diff_max", 2))) * cfg.get("rc4_w_phase", 5.0)
-    turn_score = 0.0
-    if np.isfinite(turn_diff):
-        turn_score = max(0.0, 1.0 - turn_diff / max(1.0,
-                         cfg.get("rc4_turn_diff_max", 4))) * cfg.get("rc4_w_turn", 4.0)
-    amp_score = _rc4_ratio_score(amp_ratio, cfg.get("rc4_amplitude_ratio_min", 0.30), cfg.get(
-        "rc4_amplitude_ratio_max", 3.00)) * cfg.get("rc4_w_amplitude", 3.0)
-    total = core_shape_score + event_majority_score + polarity_score + \
-        peak_timing_score + duration_score + phase_score + turn_score + amp_score
-    available_max = (
-        cfg.get("rc4_w_core_shape_r", 30.0) + cfg.get("rc4_w_event_majority", 20.0) + cfg.get("rc4_w_peak_timing", 15.0) +
-        cfg.get("rc4_w_duration", 8.0) + cfg.get("rc4_w_phase", 5.0) +
-        cfg.get("rc4_w_turn", 4.0) + cfg.get("rc4_w_amplitude", 3.0)
-    )
-    if polarity_status != "Not_Available_Not_Used":
-        available_max += cfg.get("rc4_w_polarity", 15.0)
-    score_100 = 100.0 * total / max(1e-6, available_max)
-    if score_100 >= cfg.get("rc4_identity_same_family_threshold", 75.0):
-        status, relationship = "Same_Clinical_Family_Supported", "Same_Family"
-    elif score_100 >= cfg.get("rc4_identity_variant_threshold", 60.0):
-        status, relationship = "Variant_Grouping_Supported", "Variant"
-    elif score_100 >= cfg.get("rc4_identity_weak_relation_threshold", 45.0):
-        status, relationship = "Weak_Relationship_Review", "Weak_Relation"
-    else:
-        status, relationship = "Keep_Separate", "Separate"
-    return {
-        "Source_Label": source_label, "Target_Clinical_Group": target_group, "Target_Seed_Labels": ";".join(target_seeds),
-        "Mandatory_Gates_Passed": True, "Failed_Gate": "", "Identity_Grouping_Score": round(score_100, 3),
-        "Identity_Status": status, "Relationship_Type": relationship, "Core_R": round(core_r, 5) if np.isfinite(core_r) else "",
-        "Core_R_Floor": round(r_floor, 5), "Median_BestLag_ms": round(med_lag_ms, 5) if np.isfinite(med_lag_ms) else "",
-        "Event_Support_Fraction": round(support_fraction, 5), "N_Supporting_Events": n_support, "N_Source_Events": n_total,
-        "Amplitude_Ratio": round(amp_ratio, 5) if np.isfinite(amp_ratio) else "",
-        "Duration_Ratio": round(dur_ratio, 5) if np.isfinite(dur_ratio) else "",
-        "Phase_Difference": round(phase_diff, 5) if np.isfinite(phase_diff) else "",
-        "Turn_Difference": round(turn_diff, 5) if np.isfinite(turn_diff) else "",
-        "Score_CoreShape": round(core_shape_score, 3), "Score_EventMajority": round(event_majority_score, 3),
-        "Score_Polarity": round(polarity_score, 3), "Polarity_Status": polarity_status, "Score_PeakTiming": round(peak_timing_score, 3),
-        "Score_Duration": round(duration_score, 3), "Score_Phase": round(phase_score, 3), "Score_Turn": round(turn_score, 3),
-        "Score_Amplitude": round(amp_score, 3),
-        "Evidence_Comment": "Literature-informed identity evidence score. Score supports clinical grouping only; original machine label must remain preserved.",
-    }
 
 
-def write_v20_rc4_identity_grouping_score(output_dir, master_event_table, family_qemg_csv_path, cross_template_audit_path, cfg):
-    """Creates V2_0_RC4_Identity_Grouping_Score.csv."""
-    if not pd:
-        print("[RC4] Pandas not available; skipping identity grouping score.")
-        return None, []
-    event_df = _rc4_event_df_from_master(master_event_table)
-    family_features = _rc4_family_features_from_csv(family_qemg_csv_path)
-    cross_df = _rc4_load_cross_template_audit(cross_template_audit_path)
-    cross_event_map = _rc4_extract_event_cross_rows(
-        cross_df) if not isinstance(cross_df, dict) else {}
-    if isinstance(cross_df, dict) and cross_df:
-        cross_event_map = cross_df
-    group_seeds = cfg.get("rc4_identity_group_seeds", {})
-    group_features = {}
-    for group in group_seeds:
-        gf = _rc4_group_feature(group, group_seeds, family_features)
-        if gf:
-            group_features[group] = gf
-    observed_labels = sorted(set(_rc4_clean_label(x) for x in event_df.get("level_1_label", pd.Series(
-        dtype=str) if pd else []).dropna())) if not isinstance(event_df, dict) else []
-    candidate_labels = cfg.get("rc4_identity_candidate_labels", [])
-    if candidate_labels:
-        candidate_labels = [_rc4_clean_label(x) for x in candidate_labels]
-    else:
-        candidate_labels = observed_labels
-    rows = []
-    for source in candidate_labels:
-        if source not in family_features:
-            continue
-        for group in group_features:
-            if source in set(_rc4_clean_label(x) for x in group_seeds.get(group, [])):
-                continue
-            rows.append(_rc4_identity_score_pair(
-                source, group, family_features, group_features, event_df, cross_event_map, cfg))
-    if not pd:
-        return None, rows
-    path = os.path.join(output_dir, "V2_0_RC4_Identity_Grouping_Score.csv")
-    try:
-        pd.DataFrame(rows).to_csv(path, index=False)
-    except Exception as e:
-        print(f"[RC4] Error writing identity grouping score: {e}")
-        return None, rows
-    return path, rows
 
 # =========================================================================
 # RC4 ENGINE 2 — MORPHOLOGY PHENOTYPE SCORE
 # =========================================================================
 
 
-def _rc4_score_polyphasic(feat, cfg):
-    phases = safe_float(feat.get("phases"), 0.0)
-    turns = safe_float(feat.get("turns"), 0.0)
-    dur = safe_float(feat.get("duration_ms"), np.nan)
-    late = safe_float(feat.get("late_frac"), 0.0)
-    n = safe_float(feat.get("n_events"), 0.0)
-    score = 0.0
-    score += _rc4_binary_score(phases >= cfg.get("rc4_poly_phase_min", 5)
-                               ) * cfg.get("rc4_poly_phase_weight", 35.0)
-    deadband_component_status = "Proxy_Not_Measured"
-    score += _rc4_binary_score(phases >= cfg.get("rc4_poly_phase_min", 5)
-                               and n >= 3) * cfg.get("rc4_poly_deadband_weight", 20.0)
-    score += min(1.0, n / 5.0) * cfg.get("rc4_poly_recurrence_weight", 20.0)
-    score += _rc4_binary_score(np.isfinite(dur) and dur >= cfg.get(
-        "rc4_long_duration_ms", 15.0)) * cfg.get("rc4_poly_duration_weight", 10.0)
-    score += _rc4_binary_score(turns >= cfg.get("rc4_complex_turn_min", 6)
-                               ) * cfg.get("rc4_poly_turn_weight", 10.0)
-    score += min(1.0, late / max(1e-6, cfg.get("phenotype_late_component_ratio_min",
-                 0.30))) * cfg.get("rc4_poly_late_component_weight", 5.0)
-    if score >= cfg.get("rc4_polyphasic_score_threshold", 70.0):
-        label = "Polyphasic-like"
-    elif score >= cfg.get("rc4_polyphasic_review_threshold", 50.0):
-        label = "Borderline_Polyphasic_Review"
-    else:
-        label = "Not_Strongly_Polyphasic"
-    return score, label, deadband_component_status
 
 
-def _rc4_score_complex(feat, cfg):
-    phases = safe_float(feat.get("phases"), 0.0)
-    turns = safe_float(feat.get("turns"), 0.0)
-    dur = safe_float(feat.get("duration_ms"), np.nan)
-    amp = safe_float(feat.get("amp_uv"), np.nan)
-    late = safe_float(feat.get("late_frac"), 0.0)
-    n = safe_float(feat.get("n_events"), 0.0)
-    score = 0.0
-    score += _rc4_binary_score(turns >= cfg.get("rc4_complex_turn_min", 6)
-                               ) * cfg.get("rc4_complex_turn_weight", 35.0)
-    score += min(1.0, turns / max(1.0, cfg.get("rc4_complex_turn_min", 6))
-                 ) * cfg.get("rc4_complex_directional_weight", 25.0)
-    fragmented = late >= cfg.get("phenotype_late_component_ratio_min", 0.30)
-    score += _rc4_binary_score(fragmented) * \
-        cfg.get("rc4_complex_fragmented_weight", 15.0)
-    score += min(1.0, n / 5.0) * cfg.get("rc4_complex_recurrence_weight", 15.0)
-    dur_amp_support = (
-        (np.isfinite(dur) and dur >= cfg.get("rc4_long_duration_ms", 15.0))
-        or (np.isfinite(amp) and amp >= cfg.get("rc4_high_amp_uv", 500.0))
-    )
-    score += _rc4_binary_score(dur_amp_support) * \
-        cfg.get("rc4_complex_duration_amp_weight", 10.0)
-    if score >= cfg.get("rc4_complex_score_threshold", 70.0):
-        label = "Complex/Serrated-like"
-    elif score >= cfg.get("rc4_complex_review_threshold", 50.0):
-        label = "Borderline_Complex_Review"
-    else:
-        label = "Not_Strongly_Complex"
-    return score, label
 
 
-def write_v20_rc4_morphology_phenotype_score(output_dir, family_qemg_csv_path, cfg):
-    """Creates V2_0_RC4_Morphology_Phenotype_Score.csv."""
-    if not pd:
-        print("[RC4] Pandas not available; skipping morphology phenotype score.")
-        return None, []
-    family_features = _rc4_family_features_from_csv(family_qemg_csv_path)
-    rows = []
-    for label, feat in family_features.items():
-        poly_score, poly_label, deadband_status = _rc4_score_polyphasic(
-            feat, cfg)
-        complex_score, complex_label = _rc4_score_complex(feat, cfg)
-        if complex_score >= poly_score and complex_score >= cfg.get("rc4_complex_review_threshold", 50.0):
-            primary = complex_label
-        elif poly_score >= cfg.get("rc4_polyphasic_review_threshold", 50.0):
-            primary = poly_label
-        else:
-            primary = "Simple/Non-specific-like"
-        rows.append({
-            "Family_Label": label, "N_Events": feat.get("n_events", ""), "Median_Amplitude_uV": feat.get("amp_uv", ""),
-            "Median_Duration_ms": feat.get("duration_ms", ""), "Phase_Mode": feat.get("phases", ""),
-            "Turn_Mode": feat.get("turns", ""), "Late_Component_Fraction": feat.get("late_frac", ""),
-            "Polyphasic_Evidence_Score": round(poly_score, 3), "Polyphasic_Label": poly_label,
-            "Complex_Evidence_Score": round(complex_score, 3), "Complex_Label": complex_label,
-            "Primary_Morphology_Label": primary, "Deadband_Robustness_Status": deadband_status,
-            "Evidence_Comment": "Morphology phenotype score only. This labels waveform appearance; it does not diagnose disease and does not decide identity grouping.",
-        })
-    if not pd:
-        return None, rows
-    path = os.path.join(output_dir, "V2_0_RC4_Morphology_Phenotype_Score.csv")
-    try:
-        pd.DataFrame(rows).to_csv(path, index=False)
-    except Exception as e:
-        print(f"[RC4] Error writing morphology phenotype score: {e}")
-        return None, rows
-    return path, rows
 
 # =========================================================================
 # RC4 ENGINE 3 — CLINICAL PATTERN SUSPICION SCORE
 # =========================================================================
 
 
-def _rc4_score_pattern_suspicion(feat, morph_row, cfg):
-    amp = safe_float(feat.get("amp_uv"), np.nan)
-    dur = safe_float(feat.get("duration_ms"), np.nan)
-    n = safe_float(feat.get("n_events"), 0.0)
-    poly_score = safe_float(morph_row.get("Polyphasic_Evidence_Score"), 0.0)
-    complex_score = safe_float(morph_row.get("Complex_Evidence_Score"), 0.0)
-    recruitment_status = "Not_Evaluated_In_RC4_Score"
-    neuro = 0.0
-    neuro += _rc4_binary_score(np.isfinite(dur) and dur >= cfg.get(
-        "rc4_long_duration_ms", 15.0)) * cfg.get("rc4_neuro_duration_weight", 25.0)
-    neuro += 0.0 * cfg.get("rc4_neuro_recruitment_weight", 20.0)
-    neuro += _rc4_binary_score(np.isfinite(amp) and amp >= cfg.get(
-        "rc4_high_amp_uv", 500.0)) * cfg.get("rc4_neuro_amplitude_weight", 15.0)
-    neuro += min(1.0, poly_score / 100.0) * \
-        cfg.get("rc4_neuro_polyphasia_weight", 15.0)
-    neuro += min(1.0, complex_score / 100.0) * \
-        cfg.get("rc4_neuro_complexity_weight", 15.0)
-    neuro += min(1.0, n / 5.0) * cfg.get("rc4_neuro_stability_weight", 10.0)
-    myo = 0.0
-    myo += _rc4_binary_score(np.isfinite(dur) and dur <= cfg.get(
-        "rc4_short_duration_ms", 5.0)) * cfg.get("rc4_myo_short_duration_weight", 30.0)
-    myo += 0.0 * cfg.get("rc4_myo_recruitment_weight", 20.0)
-    myo += _rc4_binary_score(np.isfinite(amp) and amp <= cfg.get(
-        "rc4_low_amp_uv", 50.0)) * cfg.get("rc4_myo_low_amplitude_weight", 20.0)
-    myo += min(1.0, poly_score / 100.0) * \
-        cfg.get("rc4_myo_polyphasia_weight", 20.0)
-    myo += min(1.0, n / 5.0) * cfg.get("rc4_myo_stability_weight", 10.0)
-    neuro_band = _rc4_band(neuro, cfg.get(
-        "rc4_neuro_score_high", 70.0), cfg.get("rc4_neuro_score_moderate", 50.0))
-    myo_band = _rc4_band(myo, cfg.get("rc4_myo_score_high", 70.0),
-                         cfg.get("rc4_myo_score_moderate", 50.0))
-    return neuro, neuro_band, myo, myo_band, recruitment_status
 
 
-def write_v20_rc4_pattern_suspicion_score(output_dir, family_qemg_csv_path, morphology_rows, cfg):
-    """Creates V2_0_RC4_Pattern_Suspicion_Score.csv."""
-    if not pd:
-        print("[RC4] Pandas not available; skipping pattern suspicion score.")
-        return None, []
-    family_features = _rc4_family_features_from_csv(family_qemg_csv_path)
-    morph_by_label = {r["Family_Label"]: r for r in morphology_rows}
-    rows = []
-    for label, feat in family_features.items():
-        morph = morph_by_label.get(label, {})
-        neuro, neuro_band, myo, myo_band, recruitment_status = _rc4_score_pattern_suspicion(
-            feat, morph, cfg)
-        rows.append({
-            "Family_Label": label, "N_Events": feat.get("n_events", ""), "Median_Amplitude_uV": feat.get("amp_uv", ""),
-            "Median_Duration_ms": feat.get("duration_ms", ""), "Phase_Mode": feat.get("phases", ""),
-            "Turn_Mode": feat.get("turns", ""), "Primary_Morphology_Label": morph.get("Primary_Morphology_Label", ""),
-            "Neurogenic_Pattern_Score": round(neuro, 3), "Neurogenic_Pattern_Band": neuro_band,
-            "Myopathic_Pattern_Score": round(myo, 3), "Myopathic_Pattern_Band": myo_band,
-            "Recruitment_Context_Status": recruitment_status,
-            "Evidence_Comment": "Pattern suspicion score only. This is not a diagnosis. Recruitment/firing context should be added before clinical claims.",
-        })
-    if not pd:
-        return None, rows
-    path = os.path.join(output_dir, "V2_0_RC4_Pattern_Suspicion_Score.csv")
-    try:
-        pd.DataFrame(rows).to_csv(path, index=False)
-    except Exception as e:
-        print(f"[RC4] Error writing pattern suspicion score: {e}")
-        return None, rows
-    return path, rows
 
 # =========================================================================
 # RC4 DOCTOR REVIEW TABLE
 # =========================================================================
 
 
-def write_v20_rc4_doctor_review_table(output_dir, identity_rows, morphology_rows, pattern_rows, cfg):
-    """Combines identity, morphology and pattern evidence into one doctor-facing table."""
-    if not pd:
-        print("[RC4] Pandas not available; skipping doctor review table.")
-        return None, []
-    morph_by_label = {r["Family_Label"]: r for r in morphology_rows}
-    pattern_by_label = {r["Family_Label"]: r for r in pattern_rows}
-    rows = []
-    for r in identity_rows:
-        source = r.get("Source_Label", "")
-        target = r.get("Target_Clinical_Group", "")
-        morph = morph_by_label.get(source, {})
-        pattern = pattern_by_label.get(source, {})
-        identity_status = r.get("Identity_Status", "")
-        relationship = r.get("Relationship_Type", "")
-        if identity_status == "Same_Clinical_Family_Supported":
-            action = f"Group under {target} clinical family; preserve {source} as machine provenance."
-        elif identity_status == "Variant_Grouping_Supported":
-            action = f"Group under {target} as variant; doctor review recommended."
-        elif identity_status == "Weak_Relationship_Review":
-            action = f"Keep separate visually or mark as weak {target}-related review."
-        elif identity_status == "Keep_Separate":
-            action = "Keep separate."
-        else:
-            action = "Insufficient data; manual review."
-        rows.append({
-            "Original_Label": source, "Candidate_Clinical_Group": target,
-            "Relationship_Type": relationship, "Identity_Grouping_Score": r.get("Identity_Grouping_Score", ""),
-            "Identity_Status": identity_status, "Mandatory_Gates_Passed": r.get("Mandatory_Gates_Passed", ""),
-            "Failed_Gate": r.get("Failed_Gate", ""), "Core_R": r.get("Core_R", ""),
-            "Event_Support_Fraction": r.get("Event_Support_Fraction", ""),
-            "Amplitude_Ratio": r.get("Amplitude_Ratio", ""), "Duration_Ratio": r.get("Duration_Ratio", ""),
-            "Phase_Difference": r.get("Phase_Difference", ""), "Turn_Difference": r.get("Turn_Difference", ""),
-            "Morphology_Label": morph.get("Primary_Morphology_Label", ""),
-            "Polyphasic_Evidence_Score": morph.get("Polyphasic_Evidence_Score", ""),
-            "Complex_Evidence_Score": morph.get("Complex_Evidence_Score", ""),
-            "Neurogenic_Pattern_Band": pattern.get("Neurogenic_Pattern_Band", ""),
-            "Neurogenic_Pattern_Score": pattern.get("Neurogenic_Pattern_Score", ""),
-            "Myopathic_Pattern_Band": pattern.get("Myopathic_Pattern_Band", ""),
-            "Myopathic_Pattern_Score": pattern.get("Myopathic_Pattern_Score", ""),
-            "Recommended_Doctor_Action": action,
-            "Important_Note": "RC4 scores are literature-informed evidence rankings. They support review decisions but are not standalone diagnoses.",
-        })
-    if not pd:
-        return None, rows
-    path = os.path.join(output_dir, "V2_0_RC4_Doctor_Review_Table.csv")
-    try:
-        pd.DataFrame(rows).to_csv(path, index=False)
-    except Exception as e:
-        print(f"[RC4] Error writing doctor review table: {e}")
-        return None, rows
-    return path, rows
 
 # =========================================================================
 # RC4 OPTIONAL PRESENTATION GROUPING
 # =========================================================================
 
 
-def apply_v20_rc4_clinical_grouping_to_master_events(master_event_table, identity_rows, cfg):
-    """    
-    Applies RC4 clinical grouping to presentation labels only.    
-    Does NOT overwrite level_1_label or original_level_1_label.    
-    """
-    if not pd:
-        return master_event_table
-    df = _rc4_event_df_from_master(master_event_table)
-    if isinstance(df, dict) or df.empty:
-        return master_event_table
-    best_by_source = {}
-    for r in identity_rows:
-        src = _rc4_clean_label(r.get("Source_Label", ""))
-        if not src:
-            continue
-        score = safe_float(r.get("Identity_Grouping_Score"), 0.0)
-        prev = best_by_source.get(src)
-        if prev is None or score > safe_float(prev.get("Identity_Grouping_Score"), 0.0):
-            best_by_source[src] = r
-    clinical_groups, relationship_types, scores, statuses, new_presentation = [], [], [], [], []
-    for _, row in df.iterrows():
-        lvl = _rc4_clean_label(row.get("level_1_label", ""))
-        best = best_by_source.get(lvl)
-        if best is None:
-            clinical_groups.append(lvl)
-            relationship_types.append("Original")
-            scores.append("")
-            statuses.append("No_RC4_Grouping")
-            new_presentation.append(row.get("presentation_label", lvl))
-            continue
-        status = best.get("Identity_Status", "")
-        target = best.get("Target_Clinical_Group", "")
-        rel = best.get("Relationship_Type", "")
-        score = best.get("Identity_Grouping_Score", "")
-        if status in {"Same_Clinical_Family_Supported", "Variant_Grouping_Supported"}:
-            clinical_groups.append(target)
-            relationship_types.append(rel)
-            scores.append(score)
-            statuses.append(status)
-            if rel == "Variant":
-                new_presentation.append(f"{target}v")
-            else:
-                new_presentation.append(target)
-        else:
-            clinical_groups.append(lvl)
-            relationship_types.append(rel if rel else "Separate")
-            scores.append(score)
-            statuses.append(status)
-            new_presentation.append(row.get("presentation_label", lvl))
-    df["rc4_clinical_identity_group"] = clinical_groups
-    df["rc4_relationship_type"] = relationship_types
-    df["rc4_identity_grouping_score"] = scores
-    df["rc4_identity_status"] = statuses
-    if cfg.get("rc4_apply_clinical_group_to_presentation", True):
-        df["presentation_label"] = new_presentation
-        df["display_label"] = new_presentation
-    if isinstance(master_event_table, list):
-        return df.to_dict('records')
-    return df
 
 # =========================================================================
 # RC4 MASTER RUNNER
 # =========================================================================
 
 
-def run_v20_rc4_evidence_scoring(output_dir, master_event_table, family_qemg_csv_path, cross_template_audit_path, cfg):
-    """Runs all RC4 evidence scoring engines."""
-    print(
-        "\\n[SYSTEM] Running V2.0-RC4 Literature-Informed Clinical Evidence Scoring...")
-    identity_path, identity_rows = write_v20_rc4_identity_grouping_score(
-        output_dir=output_dir, master_event_table=master_event_table,
-        family_qemg_csv_path=family_qemg_csv_path, cross_template_audit_path=cross_template_audit_path, cfg=cfg,
-    )
-    morphology_path, morphology_rows = write_v20_rc4_morphology_phenotype_score(
-        output_dir=output_dir, family_qemg_csv_path=family_qemg_csv_path, cfg=cfg,
-    )
-    pattern_path, pattern_rows = write_v20_rc4_pattern_suspicion_score(
-        output_dir=output_dir, family_qemg_csv_path=family_qemg_csv_path, morphology_rows=morphology_rows, cfg=cfg,
-    )
-    doctor_path, doctor_rows = write_v20_rc4_doctor_review_table(
-        output_dir=output_dir, identity_rows=identity_rows, morphology_rows=morphology_rows, pattern_rows=pattern_rows, cfg=cfg,
-    )
-    updated_master = master_event_table
-    if cfg.get("rc4_apply_clinical_group_to_presentation", True):
-        updated_master = apply_v20_rc4_clinical_grouping_to_master_events(
-            master_event_table=master_event_table, identity_rows=identity_rows, cfg=cfg,
-        )
-    print("[SYSTEM] RC4 Evidence Scoring finalized:")
-    if identity_path:
-        print(f"  -> {identity_path}")
-    if morphology_path:
-        print(f"  -> {morphology_path}")
-    if pattern_path:
-        print(f"  -> {pattern_path}")
-    if doctor_path:
-        print(f"  -> {doctor_path}")
-    return {
-        "master_event_table": updated_master,
-        "identity_path": identity_path,
-        "morphology_path": morphology_path,
-        "pattern_path": pattern_path,
-        "doctor_path": doctor_path,
-        "identity_rows": identity_rows,
-        "morphology_rows": morphology_rows,
-        "pattern_rows": pattern_rows,
-        "doctor_rows": doctor_rows,
-    }
 
 
 # =============================================================================
@@ -8776,52 +4471,10 @@ def _v22l_modee_governance_decision(row, units_data=None, filt_roi=None, fs=None
     return False, label, f'HIDDEN_ADAPTIVE_SNR_LT_{min_snr:.1f}', amp, amp_source, snr, noise, amp_flag
 
 
-def _v22h_modee_decision(row, units_data=None, filt_roi=None, fs=None, cfg=None, all_rows=None):
-    visible, label, reason, amp, amp_source, snr, noise, amp_flag = _v22l_modee_governance_decision(
-        row, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=cfg or CFG
-    )
-    return visible, label, reason, amp, amp_source
 
 
-def _v22h_filter_modee_rows(rows, units_data=None, filt_roi=None, fs=None, cfg=None):
-    """V2.2L Mode-E real-label filter. No generic unresolved rows."""
-    cfg = cfg or CFG
-    out = []
-    for r in rows or []:
-        rr = dict(r)
-        visible, label, reason, amp, amp_source, snr, noise, amp_flag = _v22l_modee_governance_decision(
-            rr, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=cfg
-        )
-        rr['V22H_ModeE_Visible'] = bool(visible)
-        rr['V22K_ModeE_SymbolOnly'] = False
-        rr['V22L_ModeE_Display_Row'] = label if visible else ''
-        rr['V22H_ModeE_Label'] = label if visible else ''
-        rr['V22H_ModeE_Reason'] = reason
-        rr['V22H_ModeE_Event_Amp_uV'] = amp
-        rr['V22H_ModeE_Local_Noise_uV'] = noise
-        rr['V22H_ModeE_Event_SNR'] = snr
-        rr['V22L_Clinical_Amp_Flag_GE_100uV'] = bool(amp_flag)
-        rr['V22H_ModeE_Amp_Source'] = amp_source
-        rr['v21_display_label'] = label if visible else ''
-        rr['v21_high_amp_review'] = False
-        rr['v21_assignment_confidence'] = _v21_assignment_confidence(
-            rr, units_data=units_data)
-        if visible:
-            out.append(rr)
-    return out
 
 
-def _v22h_census_text_from_rows(rows):
-    if not rows:
-        return 'No Mode E visible events'
-    counts = {}
-    for r in rows:
-        lab = _safe_str(r.get('V22L_ModeE_Display_Row') or r.get(
-            'V22H_ModeE_Label') or r.get('v21_display_label'))
-        if not lab:
-            continue
-        counts[lab] = counts.get(lab, 0) + 1
-    return ' | '.join(f'{k}: {v}' for k, v in sorted(counts.items(), key=lambda x: _natural_registry_sort_key(x[0]))) or 'No Mode E visible events'
 
 
 def _v22l_prepare_fullrun_display_cache(master_event_table, filt_roi=None, fs=None, cfg=None):
@@ -8845,35 +4498,6 @@ def _v22l_prepare_fullrun_display_cache(master_event_table, filt_roi=None, fs=No
     return cfg['_v22l_visible_display_labels'], alias_map
 
 
-def _v22h_modee_timeline_units(units_data, cfg=None):
-    """
-    Bottom Mode-E timeline uses the same real display labels as Mode E.
-    No MS_Main / PC_Major / Unresolved_HighSNR rows are created.
-    """
-    cfg = cfg or CFG
-    visible_labels = set(cfg.get('_v22l_visible_display_labels', []))
-    alias_map = dict(cfg.get('_v22l_unit_alias_map', {}))
-    hidden_prefixes = set(
-        cfg.get('v22l_modee_hidden_prefixes', ('LSR', 'U', 'R', 'ART', 'NOISE', 'REJ')))
-    allowed_prefixes = set(
-        cfg.get('v22l_modee_allowed_prefixes', ('F', 'HS', 'MS', 'PC', 'OPC')))
-
-    out = []
-    for u in units_data or []:
-        raw = _v22h_clean_label(u.get('registry_id', ''))
-        if not raw:
-            continue
-        display = alias_map.get(raw, raw)
-        pref = _v22h_label_prefix(display)
-        raw_pref = _v22h_label_prefix(raw)
-        if pref in hidden_prefixes or raw_pref in hidden_prefixes or pref not in allowed_prefixes:
-            continue
-        if visible_labels and display not in visible_labels:
-            continue
-        uu = dict(u)
-        uu['registry_id'] = display
-        out.append(uu)
-    return out
 
 
 def _v22h_export_modee_visibility_audit(output_dir, rows, units_data=None, filt_roi=None, fs=None, cfg=None):
@@ -10192,101 +5816,8 @@ def _v26c_template_match_for_event(row, units_data, filt_roi, fs):
     return best_lab, best_r, second_lab, second_r, margin
 
 
-def _v26c_adjudicate_event(row, units_data=None, filt_roi=None, fs=None):
-    raw = _v26b_modea_raw_label(row)
-    prefix = _v26b_label_prefix(raw)
-    certainty = str(row.get('certainty_status', '') or '').strip()
-    decision = str(row.get('v254_consolidation_decision', '') or '').strip()
-    role = str(row.get('v254_consolidation_role', '') or '').strip()
-    veto = str(row.get('veto_reason', '') or '').strip()
-    amp = _v26c_event_local_amp_uv(row, filt_roi=filt_roi, fs=fs)
-    unit = next((u for u in (units_data or []) if _v26b_clean_basic_label(u.get('registry_id', '')) == raw), None)
-    noise = safe_float((unit or {}).get('noise_level_uv', np.nan))
-    snr = float(amp / (noise + 1e-9)) if np.isfinite(amp) and np.isfinite(noise) and noise > 0 else np.nan
-    nearest, nearest_r, second, second_r, margin = _v26c_template_match_for_event(row, units_data or [], filt_roi, fs)
-
-    is_singleton = 'singleton' in decision.lower() or 'singleton' in role.lower()
-    is_rejected = prefix in {'R', 'U', 'LSR', 'ART', 'NOISE', 'REJ'} or 'reject' in certainty.lower()
-    is_candidate = certainty in {'candidate_detected', 'low_snr_recurrent'} or prefix in {'PC', 'OPC'}
-
-    reasons = []
-    if veto:
-        reasons.append(veto)
-    if is_singleton:
-        reasons.append('low-support singleton preserved as PC-labelled review')
-    if np.isfinite(nearest_r) and nearest_r >= float(CFG.get('v26c_satellite_corr_min', 0.75)):
-        reasons.append(f'nearest_template={nearest} r={nearest_r:.3f}')
-    if np.isfinite(snr):
-        reasons.append(f'local_snr={snr:.2f}')
-    if np.isfinite(amp):
-        reasons.append(f'amp={amp:.1f}uV')
-
-    if np.isfinite(amp) and amp >= float(CFG.get('v26c_giant_amp_event_uv', 2000.0)):
-        label = 'rejected_giant_wave_review' if is_rejected else 'giant_wave_review'
-        visual = 'GiantWaveReview'
-    elif np.isfinite(amp) and amp >= float(CFG.get('v26c_very_high_amp_event_uv', 1000.0)):
-        label = 'rejected_high_amp_wave_review_major' if is_rejected else 'very_high_amp_wave_review'
-        visual = 'HighAmpReview_Major'
-    elif np.isfinite(amp) and amp >= float(CFG.get('v26c_high_amp_event_uv', 500.0)):
-        label = 'rejected_high_amp_wave_review' if is_rejected else 'high_amp_wave_review'
-        visual = 'HighAmpReview'
-    elif is_singleton:
-        if np.isfinite(nearest_r) and nearest_r >= float(CFG.get('v26c_satellite_corr_min', 0.75)) and (not np.isfinite(margin) or margin >= float(CFG.get('v26c_satellite_corr_margin_min', 0.08))):
-            label = 'singleton_satellite_review'
-            visual = 'SingletonSatelliteReview'
-        elif np.isfinite(amp) and amp >= float(CFG.get('v26c_wave_amp_min_uv', 80.0)) and (not np.isfinite(snr) or snr >= float(CFG.get('v26c_wave_snr_min', 3.0))):
-            label = 'singleton_isolated_wave_review'
-            visual = 'SingletonWaveReview'
-        else:
-            label = 'singleton_low_support_review'
-            visual = 'SingletonPCReview'
-    elif is_rejected:
-        if np.isfinite(amp) and amp < float(CFG.get('v26c_wave_amp_min_uv', 80.0)) and (not np.isfinite(snr) or snr < float(CFG.get('v26c_wave_snr_min', 3.0))):
-            label = 'rejected_low_quality_noise'
-            visual = 'RejectedLowQualityNoise'
-        else:
-            label = 'rejected_probable_wave_review'
-            visual = 'RejectedProbableWaveReview'
-    elif is_candidate:
-        label = 'candidate_detected'
-        visual = 'CandidateReview'
-    else:
-        label = 'clean_detected'
-        visual = 'CleanDetected'
-
-    return {
-        'v26c_event_amp_uv': round(float(amp), 4) if np.isfinite(amp) else np.nan,
-        'v26c_local_snr': round(float(snr), 4) if np.isfinite(snr) else np.nan,
-        'v26c_nearest_family_match': nearest,
-        'v26c_nearest_family_corr': round(float(nearest_r), 4) if np.isfinite(nearest_r) else np.nan,
-        'v26c_second_family_match': second,
-        'v26c_second_family_corr': round(float(second_r), 4) if np.isfinite(second_r) else np.nan,
-        'v26c_corr_margin': round(float(margin), 4) if np.isfinite(margin) else np.nan,
-        'v26c_adjudication_label': label,
-        'v26c_adjudication_reason': '; '.join(reasons) if reasons else 'No additional V2.6C reason',
-        'v26c_mode_a_visual_class': visual,
-        'v26c_mode_e_candidate_allowed': False,
-    }
 
 
-def _v26c_noise_vs_wave_adjudication_audit_df(master_event_table, units_data, filt_roi, fs, cfg):
-    rows = []
-    for r in master_event_table or []:
-        ex = _v26b_event_rejection_explain(r)
-        adj = _v26c_adjudicate_event(r, units_data=units_data, filt_roi=filt_roi, fs=fs)
-        rows.append({
-            'event_id': r.get('event_id', ''),
-            'time_s': r.get('time_s', ''),
-            'raw_family': ex.get('mode_a_raw_family', _v26b_modea_raw_label(r)),
-            'certainty_status': r.get('certainty_status', ''),
-            'v254_clinical_display_family': r.get('v254_clinical_display_family', ''),
-            'v254_consolidation_role': r.get('v254_consolidation_role', ''),
-            'v254_consolidation_decision': r.get('v254_consolidation_decision', ''),
-            'mode_a_rejection_category': ex.get('mode_a_rejection_category', ''),
-            'mode_a_rejection_reason': ex.get('mode_a_rejection_reason', ''),
-            **adj,
-        })
-    return pd.DataFrame(rows)
 
 
 # -----------------------------------------------------------------------------
@@ -10786,27 +6317,6 @@ def run_v26_validation(output_dir, cache, cfg, roi_start=None, roi_end=None):
     }
 
 
-def _v26_attach_validation_to_rows(rows, validation_rows):
-    """Adds V2.6 confidence/phenotype columns to event rows for marker-table export and validated Mode-E summaries."""
-    if not rows or not validation_rows:
-        return rows
-    val_map = {}
-    for v in validation_rows:
-        for key in ('modee_display_family', 'clinical_display_family'):
-            lab = _v26_clean_modee_family(v.get(key, ''))
-            if lab:
-                val_map[lab] = v
-    out = []
-    for r in rows:
-        cr = dict(r)
-        fam = _v26_clean_modee_family(cr.get('v254_clinical_display_family') or cr.get(
-            'display_label') or cr.get('v21_display_label') or cr.get('level_1_label', ''))
-        v = val_map.get(fam)
-        if v:
-            for k in ('v26_confidence_tier', 'v26_risk_flags', 'v26_review_required', 'v26_neuro_score', 'v26_myo_score', 'v26_phenotype_suspicion', 'v26_phenotype_reason', 'v26_requires_effort_context'):
-                cr[k] = v.get(k, '')
-        out.append(cr)
-    return out
 
 
 def _v254_modee_clean_display_family(label):
@@ -10875,10 +6385,6 @@ CFG.update({
 })
 
 
-def _v26e_label_prefix(label):
-    s = str(label or '').strip()
-    m = re.match(r'^([A-Za-z]+)', s)
-    return m.group(1).upper() if m else ''
 
 
 def _v26e_clean_label(label):
@@ -10903,17 +6409,8 @@ def _v26e_source_metadata_from_wav(source_wav):
 
 
 
-def _v26e_reference_counts(reference_name):
-    """Reference counts are loaded only from external CSVs in later V2.6W layers."""
-    return pd.DataFrame(columns=['bin_start_s', 'doctor_morphology_label', 'doctor_count'])
 
 
-def _v26e_snippet_bounds(center_idx, fs, n, cfg):
-    pre = int(round(float(cfg.get('v26e_event_pre_ms', 12.0)) * float(fs) / 1000.0))
-    post = int(round(float(cfg.get('v26e_event_post_ms', 18.0)) * float(fs) / 1000.0))
-    a = max(0, int(center_idx) - pre)
-    b = min(int(n), int(center_idx) + post + 1)
-    return a, b, pre
 
 
 def _v26e_estimate_baseline_and_noise(filt_roi, center_idx, fs, cfg):
@@ -11021,90 +6518,8 @@ def _v26e_count_phases_and_turns(active, noise_uv, fs, cfg):
     return int(phases), int(turns), turn_density
 
 
-def _v26e_event_waveform_features(row, filt_roi, fs, cfg):
-    try:
-        p = int(row.get('roi_sample_idx', row.get('ROI_Sample_Idx', -1)))
-    except Exception:
-        p = -1
-    if p < 0 or filt_roi is None or fs is None or p >= len(filt_roi):
-        return {'feature_status': 'OUT_OF_BOUNDS'}
-    a, b, pre = _v26e_snippet_bounds(p, fs, len(filt_roi), cfg)
-    snip = np.asarray(filt_roi[a:b], dtype=float)
-    base = _v26e_estimate_baseline_and_noise(filt_roi, p, fs, cfg)
-    baseline = float(base.get('baseline_uv', 0.0))
-    centered = snip - baseline
-    ptp = float(np.nanmax(centered) - np.nanmin(centered)) if centered.size else np.nan
-    max_abs = float(np.nanmax(np.abs(centered))) if centered.size else np.nan
-    peak_rel = int(np.nanargmax(np.abs(centered))) if centered.size else 0
-    noise = base.get('local_noise_uv', np.nan)
-    noise_ref = float(noise) if np.isfinite(noise) and noise > 0 else 15.0
-    stop = max(float(cfg.get('v26e_active_stop_noise_mult', 2.0)) * noise_ref,
-               float(cfg.get('v26e_active_stop_peak_frac', 0.08)) * (max_abs if np.isfinite(max_abs) else 0.0))
-    above = np.abs(centered) >= stop
-    left = peak_rel
-    while left > 0 and above[left]:
-        left -= 1
-    right = peak_rel
-    while right < above.size - 1 and above[right]:
-        right += 1
-    left = min(max(left + 1, 0), centered.size)
-    right = max(min(right, centered.size - 1), left)
-    active = centered[left:right + 1] if centered.size else np.array([], dtype=float)
-    dur_ms = float(active.size / float(fs) * 1000.0) if active.size else 0.0
-    phases, turns, turn_density = _v26e_count_phases_and_turns(active, noise_ref, fs, cfg)
-    amp_rule = str(cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs')).lower()
-    thr = float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0))
-    crosses = False
-    if amp_rule == 'ptp':
-        crosses = bool(np.isfinite(ptp) and ptp >= thr)
-    elif amp_rule == 'abs':
-        crosses = bool(np.isfinite(max_abs) and max_abs >= thr)
-    else:
-        crosses = bool((np.isfinite(ptp) and ptp >= thr) or (np.isfinite(max_abs) and max_abs >= thr))
-    clipping = bool(np.nanmax(np.abs(snip)) >= float(cfg.get('v26e_clipping_abs_uv', 4900.0))) if snip.size else False
-    out = {
-        'feature_status': 'VALID',
-        'doctor_local_peak_to_peak_uv': ptp,
-        'doctor_max_abs_deflection_uv': max_abs,
-        'doctor_amp_rule': amp_rule,
-        'crosses_400uv': crosses,
-        'duration_ms': dur_ms,
-        'phases': phases,
-        'turns': turns,
-        'turn_density_per_ms': turn_density,
-        'clipping_flag': clipping,
-        **base,
-    }
-    return out
 
 
-def _v26e_initial_morphology_label(feat, cfg):
-    if feat.get('feature_status') != 'VALID':
-        return False, 'HighAmpReview', 'Feature extraction failed'
-    if not bool(feat.get('crosses_400uv', False)):
-        return False, 'Below_400uV_NotAnalysed', 'Below doctor 400uV counting threshold'
-    if bool(feat.get('clipping_flag', False)):
-        return False, 'HighAmpReview', 'Possible clipping/saturation; review manually'
-    if not bool(feat.get('baseline_stable', False)):
-        return False, 'Excluded_UnstableBaseline', 'Crosses threshold but baseline/recovery is unstable'
-    dur = safe_float(feat.get('duration_ms', np.nan), np.nan)
-    phases = int(safe_float(feat.get('phases', 1), 1))
-    turns = int(safe_float(feat.get('turns', 0), 0))
-    density = safe_float(feat.get('turn_density_per_ms', np.nan), np.nan)
-    ldu_like = np.isfinite(dur) and dur >= float(cfg.get('v26e_ldu_duration_ms', 8.0))
-    serrated_like = (turns >= int(cfg.get('v26e_serrated_turn_min', 6))) or (np.isfinite(density) and density >= float(cfg.get('v26e_serrated_turn_density_min_per_ms', 0.35)))
-    poly_like = phases >= int(cfg.get('v26e_poly_phase_min', 5))
-    if ldu_like and serrated_like:
-        return True, 'LDU_Serrated', f'LDU-like duration with serrated contour: duration={dur:.2f}ms turns={turns}'
-    if ldu_like and poly_like:
-        return True, 'LDU_Poly', f'LDU-like duration with polyphasic phase count: duration={dur:.2f}ms phases={phases}'
-    if serrated_like:
-        return True, 'Serrated', f'Serrated-like high-amplitude contour: turns={turns}'
-    if poly_like:
-        return True, 'Poly', f'Polyphasic-like high-amplitude waveform: phases={phases}'
-    if ldu_like:
-        return True, 'LDU', f'LDU-like high-amplitude stable waveform: duration={dur:.2f}ms'
-    return True, 'HighAmpReview', 'Above threshold and stable, but morphology does not cleanly meet LDU/poly/serrated gates'
 
 
 def _v26e_event_key_family(row):
@@ -11113,266 +6528,14 @@ def _v26e_event_key_family(row):
             _v26e_clean_label(row.get('level_1_label')) or 'Unknown')
 
 
-def _v26e_apply_fast_firing_modifier(event_rows, cfg):
-    """Mark repeated same-family eligible LDU events inside a 1-s bin as fast-firing."""
-    by_key = {}
-    for idx, r in enumerate(event_rows):
-        if not r.get('doctor_count_eligible', False):
-            continue
-        if str(r.get('doctor_morphology_label')) not in {'LDU'}:
-            continue
-        key = (float(r.get('guided_bin_start_s', np.nan)), _v26e_event_key_family(r))
-        by_key.setdefault(key, []).append(idx)
-    for key, idxs in by_key.items():
-        if len(idxs) < int(cfg.get('v26e_fast_firing_min_events_per_bin', 4)):
-            continue
-        times = sorted([float(event_rows[i].get('time_s', np.nan)) for i in idxs if np.isfinite(float(event_rows[i].get('time_s', np.nan)))])
-        if len(times) < 2:
-            continue
-        median_isi_ms = float(np.median(np.diff(times)) * 1000.0)
-        if median_isi_ms <= float(cfg.get('v26e_fast_firing_median_isi_ms_max', 150.0)):
-            for i in idxs:
-                event_rows[i]['firing_pattern_label'] = 'FastFiring'
-                event_rows[i]['doctor_morphology_label'] = 'LDU_FastFiring'
-                event_rows[i]['doctor_label_reason'] = str(event_rows[i].get('doctor_label_reason', '')) + f'; fast-firing train median_ISI={median_isi_ms:.1f}ms'
-    return event_rows
 
 
-def _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end):
-    master = cache.get('master_event_table_consolidated') or cache.get('master_event_table') or []
-    # Attach V2.6D event adjudication if validate has already run.
-    adjudication_rows = cache.get('validation_v26c_noise_wave_adjudication') or []
-    if adjudication_rows:
-        master = _v26d_attach_event_adjudication_to_rows([dict(r) for r in master], adjudication_rows)
-    filt_roi = cache.get('filt_roi')
-    fs = cache.get('fs')
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    bins = [float(x) for x in (guided_bins or [])]
-    if not bins:
-        bins = [float(x) for x in range(int(math.floor(roi_start)), int(math.ceil(roi_end)))]
-    bin_set = set(bins)
-    rows = []
-    for r in master:
-        try:
-            t = float(r.get('time_s', np.nan))
-        except Exception:
-            continue
-        if not np.isfinite(t) or t < roi_start or t >= roi_end:
-            continue
-        b = math.floor(t)
-        if bin_set and float(b) not in bin_set:
-            continue
-        raw = _v26b_modea_raw_label(r)
-        clinical = _v26_clean_modee_family(r.get('v254_clinical_display_family') or r.get('v21_display_label') or r.get('display_label') or raw)
-        feat = _v26e_event_waveform_features(r, filt_roi, fs, cfg)
-        eligible, label, reason = _v26e_initial_morphology_label(feat, cfg)
-        view_scale = int(cfg.get('v26e_default_view_scale_ms_per_div', 50))
-        if label in {'LDU_Serrated', 'Serrated'}:
-            view_scale = list(cfg.get('v26e_serrated_review_scales_ms_per_div', (10, 15, 25)))[-1]
-        row = {
-            'pipeline_version': cfg.get('pipeline_version_label', 'V2.6E'),
-            'run_id': cache.get('run_id', ''),
-            'source_wav': source_wav,
-            'muscle': muscle,
-            'recording_type': recording_type,
-            'sensitivity_uv': sensitivity_uv,
-            'roi_start_s': roi_start,
-            'roi_end_s': roi_end,
-            'guided_bin_start_s': float(b),
-            'guided_bin_end_s': float(b + 1),
-            'event_id': r.get('event_id', ''),
-            'time_s': t,
-            'roi_sample_idx': r.get('roi_sample_idx', ''),
-            'raw_family': raw,
-            'clinical_family': clinical,
-            'certainty_status': r.get('certainty_status', ''),
-            'source': r.get('source', ''),
-            'family_amp_uv': safe_float(r.get('family_amp_uv', np.nan), np.nan),
-            'event_amp_uv': safe_float(r.get('v26c_event_amp_uv', np.nan), np.nan),
-            'local_snr': safe_float(r.get('v26c_local_snr', np.nan), np.nan),
-            'duration_ms': feat.get('duration_ms', np.nan),
-            'phases': feat.get('phases', np.nan),
-            'turns': feat.get('turns', np.nan),
-            'turn_density_per_ms': feat.get('turn_density_per_ms', np.nan),
-            'doctor_local_peak_to_peak_uv': feat.get('doctor_local_peak_to_peak_uv', np.nan),
-            'doctor_max_abs_deflection_uv': feat.get('doctor_max_abs_deflection_uv', np.nan),
-            'crosses_400uv': bool(feat.get('crosses_400uv', False)),
-            'doctor_count_eligible': bool(eligible),
-            'doctor_morphology_label': label,
-            'firing_pattern_label': '',
-            'doctor_exclusion_reason': '' if eligible else reason,
-            'doctor_label_reason': reason,
-            'baseline_recovery_score': feat.get('baseline_recovery_score', np.nan),
-            'baseline_stable': bool(feat.get('baseline_stable', False)),
-            'baseline_pre_median_uv': feat.get('baseline_pre_median_uv', np.nan),
-            'baseline_post_median_uv': feat.get('baseline_post_median_uv', np.nan),
-            'baseline_pre_std_uv': feat.get('baseline_pre_std_uv', np.nan),
-            'baseline_post_std_uv': feat.get('baseline_post_std_uv', np.nan),
-            'baseline_jump_uv': feat.get('baseline_jump_uv', np.nan),
-            'baseline_slope_uv_per_ms': feat.get('baseline_slope_uv_per_ms', np.nan),
-            'clipping_flag': bool(feat.get('clipping_flag', False)),
-            'nearest_family': r.get('v26c_nearest_family_match', ''),
-            'nearest_family_corr': r.get('v26c_nearest_family_corr', ''),
-            'second_nearest_family': r.get('v26c_second_family_match', ''),
-            'corr_margin': r.get('v26c_corr_margin', ''),
-            'cofire_conflict': r.get('v26d_cofire_conflict', ''),
-            'collision_review_label': r.get('v26d_collision_review_label', ''),
-            'recommended_view_scale_ms_per_div': view_scale,
-            'mode_a_visible': True,
-            'mode_e_visible': bool(r.get('V22L_ModeE_Visible', r.get('v22h_modee_visible', False))) if 'V22L_ModeE_Visible' in r or 'v22h_modee_visible' in r else '',
-            'feature_status': feat.get('feature_status', ''),
-        }
-        rows.append(row)
-    rows = _v26e_apply_fast_firing_modifier(rows, cfg)
-    return pd.DataFrame(rows)
 
 
-def _v26e_build_bin_counts(event_df, reference_df, cfg):
-    labels = ['LDU', 'LDU_FastFiring', 'LDU_Poly', 'LDU_Serrated', 'Poly', 'Serrated', 'HighAmpReview',
-              'Excluded_UnstableBaseline', 'Below_400uV_NotAnalysed']
-    if event_df is None or event_df.empty:
-        return pd.DataFrame()
-    bins = sorted(event_df['guided_bin_start_s'].dropna().astype(float).unique().tolist())
-    rows = []
-    for b in bins:
-        sub = event_df[event_df['guided_bin_start_s'].astype(float) == float(b)]
-        row = {
-            'pipeline_version': event_df['pipeline_version'].iloc[0] if 'pipeline_version' in event_df else 'V2.6E',
-            'run_id': event_df['run_id'].iloc[0] if 'run_id' in event_df else '',
-            'source_wav': event_df['source_wav'].iloc[0] if 'source_wav' in event_df else '',
-            'muscle': event_df['muscle'].iloc[0] if 'muscle' in event_df else '',
-            'recording_type': event_df['recording_type'].iloc[0] if 'recording_type' in event_df else '',
-            'sensitivity_uv': event_df['sensitivity_uv'].iloc[0] if 'sensitivity_uv' in event_df else np.nan,
-            'bin_start_s': float(b),
-            'bin_end_s': float(b + 1.0),
-            'n_events_total': int(len(sub)),
-            'n_crosses_400uv': int(sub['crosses_400uv'].astype(bool).sum()) if 'crosses_400uv' in sub else 0,
-            'n_doctor_count_eligible': int(sub['doctor_count_eligible'].astype(bool).sum()) if 'doctor_count_eligible' in sub else 0,
-        }
-        for lab in labels:
-            row[f'{lab}_count'] = int((sub['doctor_morphology_label'].astype(str) == lab).sum())
-        # Compatibility aliases requested earlier.
-        row['Rejected_HighAmpReview_count'] = int(sub['doctor_morphology_label'].astype(str).eq('HighAmpReview').sum() & sub['certainty_status'].astype(str).str.contains('reject', case=False, na=False).sum()) if False else int(((sub['doctor_morphology_label'].astype(str) == 'HighAmpReview') & sub['certainty_status'].astype(str).str.contains('reject', case=False, na=False)).sum())
-        row['GiantAmpReview_count'] = int((sub['doctor_local_peak_to_peak_uv'].astype(float) >= float(CFG.get('salience_giant_amp_uv', 3000.0))).sum()) if 'doctor_local_peak_to_peak_uv' in sub else 0
-        # Doctor reference columns and deltas.
-        if reference_df is not None and not reference_df.empty:
-            ref_sub = reference_df[reference_df['bin_start_s'].astype(float) == float(b)]
-            doctor_total = int(ref_sub['doctor_count'].sum()) if not ref_sub.empty else 0
-            row['doctor_total_count'] = doctor_total
-            for lab in ['LDU', 'LDU_FastFiring', 'LDU_Poly', 'LDU_Serrated']:
-                d = int(ref_sub.loc[ref_sub['doctor_morphology_label'] == lab, 'doctor_count'].sum()) if not ref_sub.empty else 0
-                p = int(row.get(f'{lab}_count', 0))
-                row[f'doctor_{lab}_count'] = d
-                row[f'delta_{lab}'] = p - d
-            row['pipeline_total_count'] = int(row['n_doctor_count_eligible'])
-            row['delta_total'] = int(row['pipeline_total_count'] - doctor_total)
-        row['notes'] = 'Mutually exclusive morphology counts. LDU_FastFiring is stored separately from LDU for external human-reference comparison.'
-        rows.append(row)
-    return pd.DataFrame(rows)
 
 
-def _v26e_build_reference_match_audit(event_df, reference_df):
-    if reference_df is None or reference_df.empty:
-        return pd.DataFrame()
-    rows = []
-    for _, ref in reference_df.iterrows():
-        b = float(ref['bin_start_s'])
-        expected_label = str(ref['doctor_morphology_label'])
-        expected_count = int(ref['doctor_count'])
-        sub = event_df[event_df['guided_bin_start_s'].astype(float) == b] if event_df is not None and not event_df.empty else pd.DataFrame()
-        label_sub = sub[sub['doctor_morphology_label'].astype(str) == expected_label] if not sub.empty else pd.DataFrame()
-        eligible_sub = sub[sub['doctor_count_eligible'].astype(bool)] if not sub.empty and 'doctor_count_eligible' in sub else pd.DataFrame()
-        cross_sub = sub[sub['crosses_400uv'].astype(bool)] if not sub.empty and 'crosses_400uv' in sub else pd.DataFrame()
-        best = cross_sub.sort_values('doctor_local_peak_to_peak_uv', ascending=False).head(1) if not cross_sub.empty else pd.DataFrame()
-        pipeline_count = int(len(label_sub))
-        if pipeline_count == expected_count:
-            status = 'Matched'
-            reason = ''
-        elif sub.empty:
-            status = 'Pipeline_Event_Missing'
-            reason = 'No events detected in this 1-second doctor bin'
-        elif cross_sub.empty:
-            status = 'Matched_But_Below_400' if len(sub) else 'Pipeline_Event_Missing'
-            reason = 'Events exist, but none cross algorithmic 400uV rule'
-        elif not eligible_sub.empty and pipeline_count != expected_count:
-            status = 'Detected_But_Different_Label'
-            reason = f'Pipeline {expected_label} count={pipeline_count}, doctor count={expected_count}'
-        else:
-            status = 'Detected_As_Rejected_HighAmpReview'
-            reason = 'Above-threshold event(s) exist, but baseline/review gates prevented direct count'
-        rows.append({
-            'source_wav': event_df['source_wav'].iloc[0] if event_df is not None and not event_df.empty and 'source_wav' in event_df else '',
-            'muscle': event_df['muscle'].iloc[0] if event_df is not None and not event_df.empty and 'muscle' in event_df else '',
-            'doctor_label': expected_label,
-            'doctor_time_start_s': b,
-            'doctor_time_end_s': b + 1.0,
-            'mapped_bin_start_s': b,
-            'expected_label': expected_label,
-            'expected_count': expected_count,
-            'pipeline_count_for_expected_label': pipeline_count,
-            'n_pipeline_events_in_window': int(len(sub)),
-            'n_pipeline_events_cross_400uv': int(len(cross_sub)),
-            'n_pipeline_doctor_eligible': int(len(eligible_sub)),
-            'pipeline_best_event_time_s': float(best['time_s'].iloc[0]) if not best.empty else np.nan,
-            'pipeline_best_event_amp_uv': float(best['doctor_local_peak_to_peak_uv'].iloc[0]) if not best.empty else np.nan,
-            'pipeline_best_event_label': str(best['raw_family'].iloc[0]) if not best.empty else '',
-            'pipeline_morphology_label': str(best['doctor_morphology_label'].iloc[0]) if not best.empty else '',
-            'match_status': status,
-            'mismatch_reason': reason,
-        })
-    return pd.DataFrame(rows)
 
 
-def write_v26e_doctor_morphology_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference='auto'):
-    os.makedirs(output_dir, exist_ok=True)
-    event_df = _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
-    ref_df = _v26e_reference_counts(doctor_reference)
-    bin_df = _v26e_build_bin_counts(event_df, ref_df, cfg)
-    match_df = _v26e_build_reference_match_audit(event_df, ref_df)
-    event_path = os.path.join(output_dir, 'V2_6E_Doctor_Event_Morphology_Audit.csv')
-    bin_path = os.path.join(output_dir, 'V2_6E_Doctor_Bin_Morphology_Counts.csv')
-    match_path = os.path.join(output_dir, 'V2_6E_Reference_Match_Audit.csv')
-    manifest_path = os.path.join(output_dir, 'V2_6E_Run_Manifest.json')
-    event_df.to_csv(event_path, index=False)
-    bin_df.to_csv(bin_path, index=False)
-    match_df.to_csv(match_path, index=False)
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    manifest = {
-        'pipeline_version': cfg.get('pipeline_version_label', 'V2.6E'),
-        'version_label': cfg.get('version_label', 'V2.6E Doctor Morphology Overlay'),
-        'source_wav': source_wav,
-        'muscle': muscle,
-        'recording_type': recording_type,
-        'sensitivity_uv': None if not np.isfinite(sensitivity_uv) else float(sensitivity_uv),
-        'roi_start_s': float(roi_start),
-        'roi_end_s': float(roi_end),
-        'guided_bins': [float(x) for x in (guided_bins or [])],
-        'doctor_reference': str(doctor_reference),
-        'doctor_targets': ref_df.to_dict('records') if ref_df is not None and not ref_df.empty else [],
-        'amp_threshold_uv': float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0)),
-        'amp_crossing_rule': cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs'),
-        'timestamp_unix': int(time.time()),
-        'outputs': {
-            'event_morphology_audit': event_path,
-            'bin_morphology_counts': bin_path,
-            'reference_match_audit': match_path,
-        }
-    }
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(manifest, f, indent=2)
-    return {
-        'event_df': event_df,
-        'bin_df': bin_df,
-        'match_df': match_df,
-        'paths': {
-            'event': event_path,
-            'bin': bin_path,
-            'match': match_path,
-            'manifest': manifest_path,
-        }
-    }
 
 
 
@@ -11454,539 +6617,20 @@ def _v26f_segment_around_peak(centered, fs, noise_ref, max_abs, cfg, noise_key, 
     return centered[left:right + 1], int(left), int(right)
 
 
-def _v26e_event_waveform_features(row, filt_roi, fs, cfg):
-    """V2.6F override: calibrated amplitude + wider doctor morphology envelope."""
-    try:
-        p = int(row.get('roi_sample_idx', row.get('ROI_Sample_Idx', -1)))
-    except Exception:
-        p = -1
-    if p < 0 or filt_roi is None or fs is None or p >= len(filt_roi):
-        return {'feature_status': 'OUT_OF_BOUNDS'}
-
-    a, b, pre = _v26f_morphology_snippet_bounds(p, fs, len(filt_roi), cfg)
-    snip = np.asarray(filt_roi[a:b], dtype=float)
-    base = _v26e_estimate_baseline_and_noise(filt_roi, p, fs, cfg)
-    baseline = float(base.get('baseline_uv', 0.0))
-    centered = snip - baseline
-
-    raw_ptp = float(np.nanmax(centered) - np.nanmin(centered)) if centered.size else np.nan
-    raw_max_abs = float(np.nanmax(np.abs(centered))) if centered.size else np.nan
-    factor = float(cfg.get('v26f_doctor_amp_calibration_factor', 1.0))
-    cal_ptp = raw_ptp * factor if np.isfinite(raw_ptp) else np.nan
-    cal_abs = raw_max_abs * factor if np.isfinite(raw_max_abs) else np.nan
-
-    noise = base.get('local_noise_uv', np.nan)
-    noise_ref = float(noise) if np.isfinite(noise) and noise > 0 else 15.0
-
-    core, core_left, core_right = _v26f_segment_around_peak(
-        centered, fs, noise_ref, raw_max_abs, cfg,
-        'v26f_core_stop_noise_mult', 'v26f_core_stop_peak_frac', bridge=False,
-    )
-    env, env_left, env_right = _v26f_segment_around_peak(
-        centered, fs, noise_ref, raw_max_abs, cfg,
-        'v26f_envelope_stop_noise_mult', 'v26f_envelope_stop_peak_frac', bridge=True,
-    )
-
-    core_dur_ms = float(core.size / float(fs) * 1000.0) if core.size else 0.0
-    env_dur_ms = float(env.size / float(fs) * 1000.0) if env.size else 0.0
-    core_phases, core_turns, core_turn_density = _v26e_count_phases_and_turns(core, noise_ref, fs, cfg)
-    env_phases, env_turns, env_turn_density = _v26e_count_phases_and_turns(env, noise_ref, fs, cfg)
-    env_ptp = float(np.nanmax(env) - np.nanmin(env)) if env.size else np.nan
-    env_abs = float(np.nanmax(np.abs(env))) if env.size else np.nan
-    cal_env_ptp = env_ptp * factor if np.isfinite(env_ptp) else np.nan
-    cal_env_abs = env_abs * factor if np.isfinite(env_abs) else np.nan
-
-    amp_rule = str(cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs')).lower()
-    thr = float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0))
-    raw_cross = False
-    cal_cross = False
-    if amp_rule == 'ptp':
-        raw_cross = bool(np.isfinite(raw_ptp) and raw_ptp >= thr)
-        cal_cross = bool(np.isfinite(cal_ptp) and cal_ptp >= thr)
-    elif amp_rule == 'abs':
-        raw_cross = bool(np.isfinite(raw_max_abs) and raw_max_abs >= thr)
-        cal_cross = bool(np.isfinite(cal_abs) and cal_abs >= thr)
-    else:
-        raw_cross = bool((np.isfinite(raw_ptp) and raw_ptp >= thr) or (np.isfinite(raw_max_abs) and raw_max_abs >= thr))
-        cal_cross = bool((np.isfinite(cal_ptp) and cal_ptp >= thr) or (np.isfinite(cal_abs) and cal_abs >= thr))
-
-    margin = (cal_ptp - thr) if np.isfinite(cal_ptp) else np.nan
-    low_conf = bool(np.isfinite(margin) and abs(margin) <= float(cfg.get('v26f_low_confidence_margin_uv', 25.0)))
-    clipping = bool(np.nanmax(np.abs(snip)) >= float(cfg.get('v26e_clipping_abs_uv', 4900.0))) if snip.size else False
-
-    return {
-        'feature_status': 'VALID',
-        # V2.6E-compatible names now represent raw WAV-derived values.
-        'doctor_local_peak_to_peak_uv': raw_ptp,
-        'doctor_max_abs_deflection_uv': raw_max_abs,
-        'doctor_amp_rule': amp_rule,
-        'crosses_400uv_raw': raw_cross,
-        # Backwards-compatible crossing column now uses calibrated doctor amplitude.
-        'crosses_400uv': cal_cross,
-        'crosses_400uv_calibrated': cal_cross,
-        'doctor_amp_calibration_factor': factor,
-        'doctor_calibrated_peak_to_peak_uv': cal_ptp,
-        'doctor_calibrated_max_abs_deflection_uv': cal_abs,
-        'doctor_amp_margin_to_400_uv': margin,
-        'doctor_near_threshold_low_confidence': low_conf,
-        'duration_ms': core_dur_ms,
-        'doctor_core_duration_ms': core_dur_ms,
-        'doctor_envelope_duration_ms': env_dur_ms,
-        'phases': core_phases,
-        'turns': core_turns,
-        'turn_density_per_ms': core_turn_density,
-        'doctor_envelope_phases': env_phases,
-        'doctor_envelope_turns': env_turns,
-        'doctor_envelope_turn_density_per_ms': env_turn_density,
-        'doctor_envelope_peak_to_peak_uv': env_ptp,
-        'doctor_envelope_abs_deflection_uv': env_abs,
-        'doctor_calibrated_envelope_peak_to_peak_uv': cal_env_ptp,
-        'doctor_calibrated_envelope_abs_deflection_uv': cal_env_abs,
-        'clipping_flag': clipping,
-        **base,
-    }
 
 
-def _v26f_classify_from_features(feat, cfg):
-    """Return clean_eligible, review_candidate, label, discovery_label, exclusion, reason."""
-    if feat.get('feature_status') != 'VALID':
-        return False, True, 'HighAmpReview', 'FeatureExtractionFailed', 'Feature extraction failed', 'Feature extraction failed'
-
-    if not bool(feat.get('crosses_400uv_calibrated', feat.get('crosses_400uv', False))):
-        return False, False, 'Below_400uV_NotAnalysed', 'Below_400uV_NotAnalysed', 'Below calibrated doctor 400uV threshold', 'Below calibrated doctor 400uV threshold'
-
-    env_phases = int(safe_float(feat.get('doctor_envelope_phases', feat.get('phases', 1)), 1))
-    env_turns = int(safe_float(feat.get('doctor_envelope_turns', feat.get('turns', 0)), 0))
-    env_density = safe_float(feat.get('doctor_envelope_turn_density_per_ms', feat.get('turn_density_per_ms', np.nan)), np.nan)
-    cal_ptp = safe_float(feat.get('doctor_calibrated_peak_to_peak_uv', np.nan), np.nan)
-    env_dur = safe_float(feat.get('doctor_envelope_duration_ms', feat.get('duration_ms', np.nan)), np.nan)
-
-    high_amp_ldu_like = bool(np.isfinite(cal_ptp) and cal_ptp >= float(cfg.get('v26f_min_ldu_like_calibrated_ptp_uv', 400.0)))
-    serrated_like = (env_turns >= int(cfg.get('v26f_serrated_turn_min', cfg.get('v26e_serrated_turn_min', 6)))) or (
-        np.isfinite(env_density) and env_density >= float(cfg.get('v26f_serrated_turn_density_min_per_ms', cfg.get('v26e_serrated_turn_density_min_per_ms', 0.35)))
-    )
-    poly_like = env_phases >= int(cfg.get('v26f_poly_phase_min', cfg.get('v26e_poly_phase_min', 5)))
-
-    if high_amp_ldu_like and serrated_like:
-        discovery = 'LDU_Serrated'
-        reason_core = f'calibrated PTP={cal_ptp:.1f}uV with serrated envelope turns={env_turns}, duration={env_dur:.2f}ms'
-    elif high_amp_ldu_like and poly_like:
-        discovery = 'LDU_Poly'
-        reason_core = f'calibrated PTP={cal_ptp:.1f}uV with polyphasic envelope phases={env_phases}, duration={env_dur:.2f}ms'
-    elif high_amp_ldu_like:
-        discovery = 'LDU'
-        reason_core = f'calibrated PTP={cal_ptp:.1f}uV crosses doctor 400uV threshold'
-    elif serrated_like:
-        discovery = 'Serrated'
-        reason_core = f'serrated-like contour but calibrated PTP below LDU floor: turns={env_turns}'
-    elif poly_like:
-        discovery = 'Poly'
-        reason_core = f'polyphasic-like contour but calibrated PTP below LDU floor: phases={env_phases}'
-    else:
-        discovery = 'HighAmpReview'
-        reason_core = f'above threshold but morphology ambiguous: calibrated PTP={cal_ptp:.1f}uV'
-
-    clipping = bool(feat.get('clipping_flag', False))
-    baseline_stable = bool(feat.get('baseline_stable', False))
-    if clipping:
-        review = bool(cfg.get('v26f_count_clipped_as_review_candidate', True))
-        return False, review, 'HighAmpReview', discovery, 'Possible clipping/saturation; review manually', reason_core + '; clipping/saturation review'
-    if not baseline_stable:
-        review = bool(cfg.get('v26f_count_unstable_as_review_candidate', True))
-        return False, review, 'Excluded_UnstableBaseline', discovery, 'Crosses calibrated threshold but baseline/recovery is unstable', reason_core + '; unstable baseline review candidate'
-    return True, False, discovery, discovery, '', reason_core
 
 
-def _v26e_initial_morphology_label(feat, cfg):
-    """V2.6F-compatible wrapper for old call sites."""
-    clean, review, label, discovery, exclusion, reason = _v26f_classify_from_features(feat, cfg)
-    return bool(clean), label, reason if clean else exclusion
 
 
-def _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end):
-    """V2.6F override: event-level audit with calibrated amplitude and clean/review tiers."""
-    master = cache.get('master_event_table_consolidated') or cache.get('master_event_table') or []
-    adjudication_rows = cache.get('validation_v26c_noise_wave_adjudication') or []
-    if adjudication_rows:
-        master = _v26d_attach_event_adjudication_to_rows([dict(r) for r in master], adjudication_rows)
-    filt_roi = cache.get('filt_roi')
-    fs = cache.get('fs')
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    bins = [float(x) for x in (guided_bins or [])]
-    if not bins:
-        bins = [float(x) for x in range(int(math.floor(roi_start)), int(math.ceil(roi_end)))]
-    bin_set = set(bins)
-    rows = []
-    for r in master:
-        try:
-            t = float(r.get('time_s', np.nan))
-        except Exception:
-            continue
-        if not np.isfinite(t) or t < roi_start or t >= roi_end:
-            continue
-        b = math.floor(t)
-        if bin_set and float(b) not in bin_set:
-            continue
-        raw = _v26b_modea_raw_label(r)
-        clinical = _v26_clean_modee_family(r.get('v254_clinical_display_family') or r.get('v21_display_label') or r.get('display_label') or raw)
-        feat = _v26e_event_waveform_features(r, filt_roi, fs, cfg)
-        clean_eligible, review_candidate, label, discovery_label, exclusion, reason = _v26f_classify_from_features(feat, cfg)
-        view_scale = int(cfg.get('v26e_default_view_scale_ms_per_div', 50))
-        if discovery_label in {'LDU_Serrated', 'Serrated'} or label in {'LDU_Serrated', 'Serrated'}:
-            view_scale = list(cfg.get('v26e_serrated_review_scales_ms_per_div', (10, 15, 25)))[-1]
-        row = {
-            'pipeline_version': cfg.get('pipeline_version_label', 'V2.6F'),
-            'run_id': cache.get('run_id', ''),
-            'source_wav': source_wav,
-            'muscle': muscle,
-            'recording_type': recording_type,
-            'sensitivity_uv': sensitivity_uv,
-            'roi_start_s': roi_start,
-            'roi_end_s': roi_end,
-            'guided_bin_start_s': float(b),
-            'guided_bin_end_s': float(b + 1),
-            'event_id': r.get('event_id', ''),
-            'time_s': t,
-            'roi_sample_idx': r.get('roi_sample_idx', ''),
-            'raw_family': raw,
-            'clinical_family': clinical,
-            'certainty_status': r.get('certainty_status', ''),
-            'source': r.get('source', ''),
-            'family_amp_uv': safe_float(r.get('family_amp_uv', np.nan), np.nan),
-            'event_amp_uv': safe_float(r.get('v26c_event_amp_uv', np.nan), np.nan),
-            'local_snr': safe_float(r.get('v26c_local_snr', np.nan), np.nan),
-            'duration_ms': feat.get('duration_ms', np.nan),
-            'doctor_core_duration_ms': feat.get('doctor_core_duration_ms', np.nan),
-            'doctor_envelope_duration_ms': feat.get('doctor_envelope_duration_ms', np.nan),
-            'phases': feat.get('phases', np.nan),
-            'turns': feat.get('turns', np.nan),
-            'turn_density_per_ms': feat.get('turn_density_per_ms', np.nan),
-            'doctor_envelope_phases': feat.get('doctor_envelope_phases', np.nan),
-            'doctor_envelope_turns': feat.get('doctor_envelope_turns', np.nan),
-            'doctor_envelope_turn_density_per_ms': feat.get('doctor_envelope_turn_density_per_ms', np.nan),
-            'doctor_local_peak_to_peak_uv': feat.get('doctor_local_peak_to_peak_uv', np.nan),
-            'doctor_max_abs_deflection_uv': feat.get('doctor_max_abs_deflection_uv', np.nan),
-            'doctor_envelope_peak_to_peak_uv': feat.get('doctor_envelope_peak_to_peak_uv', np.nan),
-            'doctor_envelope_abs_deflection_uv': feat.get('doctor_envelope_abs_deflection_uv', np.nan),
-            'doctor_amp_calibration_factor': feat.get('doctor_amp_calibration_factor', cfg.get('v26f_doctor_amp_calibration_factor', 1.0)),
-            'doctor_calibrated_peak_to_peak_uv': feat.get('doctor_calibrated_peak_to_peak_uv', np.nan),
-            'doctor_calibrated_max_abs_deflection_uv': feat.get('doctor_calibrated_max_abs_deflection_uv', np.nan),
-            'doctor_calibrated_envelope_peak_to_peak_uv': feat.get('doctor_calibrated_envelope_peak_to_peak_uv', np.nan),
-            'doctor_calibrated_envelope_abs_deflection_uv': feat.get('doctor_calibrated_envelope_abs_deflection_uv', np.nan),
-            'doctor_amp_margin_to_400_uv': feat.get('doctor_amp_margin_to_400_uv', np.nan),
-            'doctor_near_threshold_low_confidence': bool(feat.get('doctor_near_threshold_low_confidence', False)),
-            'crosses_400uv_raw': bool(feat.get('crosses_400uv_raw', False)),
-            'crosses_400uv_calibrated': bool(feat.get('crosses_400uv_calibrated', feat.get('crosses_400uv', False))),
-            # Backwards-compatible alias now uses calibrated crossing.
-            'crosses_400uv': bool(feat.get('crosses_400uv_calibrated', feat.get('crosses_400uv', False))),
-            'doctor_clean_count_eligible': bool(clean_eligible),
-            'doctor_review_count_candidate': bool(review_candidate),
-            'doctor_count_eligible': bool(clean_eligible),
-            'doctor_clean_plus_review_candidate': bool(clean_eligible or review_candidate),
-            'doctor_morphology_label': label,
-            'doctor_discovery_label': discovery_label,
-            'firing_pattern_label': '',
-            'doctor_count_tier': 'clean' if clean_eligible else ('review_candidate' if review_candidate else 'not_counted'),
-            'doctor_exclusion_reason': exclusion,
-            'doctor_label_reason': reason,
-            'baseline_recovery_score': feat.get('baseline_recovery_score', np.nan),
-            'baseline_stable': bool(feat.get('baseline_stable', False)),
-            'baseline_pre_median_uv': feat.get('baseline_pre_median_uv', np.nan),
-            'baseline_post_median_uv': feat.get('baseline_post_median_uv', np.nan),
-            'baseline_pre_std_uv': feat.get('baseline_pre_std_uv', np.nan),
-            'baseline_post_std_uv': feat.get('baseline_post_std_uv', np.nan),
-            'baseline_jump_uv': feat.get('baseline_jump_uv', np.nan),
-            'baseline_slope_uv_per_ms': feat.get('baseline_slope_uv_per_ms', np.nan),
-            'clipping_flag': bool(feat.get('clipping_flag', False)),
-            'nearest_family': r.get('v26c_nearest_family_match', ''),
-            'nearest_family_corr': r.get('v26c_nearest_family_corr', ''),
-            'second_nearest_family': r.get('v26c_second_family_match', ''),
-            'corr_margin': r.get('v26c_corr_margin', ''),
-            'cofire_conflict': r.get('v26d_cofire_conflict', ''),
-            'collision_review_label': r.get('v26d_collision_review_label', ''),
-            'recommended_view_scale_ms_per_div': view_scale,
-            'mode_a_visible': True,
-            'mode_e_visible': bool(r.get('V22L_ModeE_Visible', r.get('v22h_modee_visible', False))) if 'V22L_ModeE_Visible' in r or 'v22h_modee_visible' in r else '',
-            'feature_status': feat.get('feature_status', ''),
-        }
-        rows.append(row)
-    rows = _v26e_apply_fast_firing_modifier(rows, cfg)
-    return pd.DataFrame(rows)
 
 
-def _v26e_apply_fast_firing_modifier(event_rows, cfg):
-    """V2.6F override: fast firing can be applied to calibrated clean LDU events."""
-    by_key = {}
-    for idx, r in enumerate(event_rows):
-        if not r.get('doctor_clean_count_eligible', r.get('doctor_count_eligible', False)):
-            continue
-        if str(r.get('doctor_morphology_label')) != 'LDU':
-            continue
-        key = (float(r.get('guided_bin_start_s', np.nan)), _v26e_event_key_family(r))
-        by_key.setdefault(key, []).append(idx)
-    for key, idxs in by_key.items():
-        if len(idxs) < int(cfg.get('v26e_fast_firing_min_events_per_bin', 4)):
-            continue
-        times = sorted([float(event_rows[i].get('time_s', np.nan)) for i in idxs if np.isfinite(float(event_rows[i].get('time_s', np.nan)))])
-        if len(times) < 2:
-            continue
-        median_isi_ms = float(np.median(np.diff(times)) * 1000.0)
-        if median_isi_ms <= float(cfg.get('v26e_fast_firing_median_isi_ms_max', 150.0)):
-            for i in idxs:
-                event_rows[i]['firing_pattern_label'] = 'FastFiring'
-                event_rows[i]['doctor_morphology_label'] = 'LDU_FastFiring'
-                event_rows[i]['doctor_discovery_label'] = 'LDU_FastFiring'
-                event_rows[i]['doctor_label_reason'] = str(event_rows[i].get('doctor_label_reason', '')) + f'; fast-firing train median_ISI={median_isi_ms:.1f}ms'
-    return event_rows
 
 
-def _v26e_build_bin_counts(event_df, reference_df, cfg):
-    """V2.6F override: export strict clean counts and clean+review discovery counts."""
-    labels = ['LDU', 'LDU_FastFiring', 'LDU_Poly', 'LDU_Serrated', 'Poly', 'Serrated', 'HighAmpReview',
-              'Excluded_UnstableBaseline', 'Below_400uV_NotAnalysed']
-    discovery_labels = ['LDU', 'LDU_FastFiring', 'LDU_Poly', 'LDU_Serrated', 'Poly', 'Serrated', 'HighAmpReview']
-    if event_df is None or event_df.empty:
-        return pd.DataFrame()
-    bins = sorted(event_df['guided_bin_start_s'].dropna().astype(float).unique().tolist())
-    rows = []
-    for b in bins:
-        sub = event_df[event_df['guided_bin_start_s'].astype(float) == float(b)]
-        clean_mask = sub['doctor_clean_count_eligible'].astype(bool) if 'doctor_clean_count_eligible' in sub else sub.get('doctor_count_eligible', pd.Series(False, index=sub.index)).astype(bool)
-        review_mask = sub['doctor_review_count_candidate'].astype(bool) if 'doctor_review_count_candidate' in sub else pd.Series(False, index=sub.index)
-        clean_plus_review = clean_mask | review_mask
-        row = {
-            'pipeline_version': event_df['pipeline_version'].iloc[0] if 'pipeline_version' in event_df else 'V2.6F',
-            'run_id': event_df['run_id'].iloc[0] if 'run_id' in event_df else '',
-            'source_wav': event_df['source_wav'].iloc[0] if 'source_wav' in event_df else '',
-            'muscle': event_df['muscle'].iloc[0] if 'muscle' in event_df else '',
-            'recording_type': event_df['recording_type'].iloc[0] if 'recording_type' in event_df else '',
-            'sensitivity_uv': event_df['sensitivity_uv'].iloc[0] if 'sensitivity_uv' in event_df else np.nan,
-            'doctor_amp_calibration_factor': event_df['doctor_amp_calibration_factor'].iloc[0] if 'doctor_amp_calibration_factor' in event_df else cfg.get('v26f_doctor_amp_calibration_factor', 1.0),
-            'bin_start_s': float(b),
-            'bin_end_s': float(b + 1.0),
-            'n_events_total': int(len(sub)),
-            'n_crosses_400uv_raw': int(sub['crosses_400uv_raw'].astype(bool).sum()) if 'crosses_400uv_raw' in sub else 0,
-            'n_crosses_400uv_calibrated': int(sub['crosses_400uv_calibrated'].astype(bool).sum()) if 'crosses_400uv_calibrated' in sub else int(sub['crosses_400uv'].astype(bool).sum()) if 'crosses_400uv' in sub else 0,
-            'n_doctor_clean_count_eligible': int(clean_mask.sum()),
-            'n_doctor_review_count_candidate': int(review_mask.sum()),
-            'n_doctor_clean_plus_review_candidate': int(clean_plus_review.sum()),
-        }
-        for lab in labels:
-            row[f'{lab}_clean_count'] = int(((sub['doctor_morphology_label'].astype(str) == lab) & clean_mask).sum())
-            row[f'{lab}_review_candidate_count'] = int(((sub['doctor_discovery_label'].astype(str) == lab) & review_mask).sum()) if 'doctor_discovery_label' in sub else 0
-            # Backwards-compatible strict count column.
-            row[f'{lab}_count'] = row[f'{lab}_clean_count']
-        for lab in discovery_labels:
-            row[f'{lab}_clean_plus_review_count'] = int(((sub['doctor_discovery_label'].astype(str) == lab) & clean_plus_review).sum()) if 'doctor_discovery_label' in sub else int(((sub['doctor_morphology_label'].astype(str) == lab) & clean_plus_review).sum())
-        row['Rejected_HighAmpReview_count'] = int(((sub['doctor_morphology_label'].astype(str) == 'HighAmpReview') & sub['certainty_status'].astype(str).str.contains('reject', case=False, na=False)).sum())
-        row['GiantAmpReview_count'] = int((sub['doctor_calibrated_peak_to_peak_uv'].astype(float) >= float(CFG.get('salience_giant_amp_uv', 3000.0))).sum()) if 'doctor_calibrated_peak_to_peak_uv' in sub else 0
-        if reference_df is not None and not reference_df.empty:
-            ref_sub = reference_df[reference_df['bin_start_s'].astype(float) == float(b)]
-            doctor_total = int(ref_sub['doctor_count'].sum()) if not ref_sub.empty else 0
-            row['doctor_total_count'] = doctor_total
-            for lab in ['LDU', 'LDU_FastFiring', 'LDU_Poly', 'LDU_Serrated']:
-                d = int(ref_sub.loc[ref_sub['doctor_morphology_label'] == lab, 'doctor_count'].sum()) if not ref_sub.empty else 0
-                p_clean = int(row.get(f'{lab}_clean_count', 0))
-                p_discovery = int(row.get(f'{lab}_clean_plus_review_count', 0))
-                row[f'doctor_{lab}_count'] = d
-                row[f'delta_clean_{lab}'] = p_clean - d
-                row[f'delta_clean_plus_review_{lab}'] = p_discovery - d
-                # Backwards-compatible delta alias uses strict clean count.
-                row[f'delta_{lab}'] = p_clean - d
-            row['pipeline_total_count'] = int(row['n_doctor_clean_count_eligible'])
-            row['pipeline_clean_total'] = int(row['n_doctor_clean_count_eligible'])
-            row['pipeline_review_candidate_total'] = int(row['n_doctor_review_count_candidate'])
-            row['pipeline_clean_plus_review_total'] = int(row['n_doctor_clean_plus_review_candidate'])
-            row['delta_total'] = int(row['pipeline_clean_total'] - doctor_total)
-            row['delta_clean'] = int(row['pipeline_clean_total'] - doctor_total)
-            row['delta_clean_plus_review'] = int(row['pipeline_clean_plus_review_total'] - doctor_total)
-        row['notes'] = 'V2.6I discovery mode: human counts are audit/reference only; algorithmic clean + review candidates are not clipped to human visual counts. Clinical 400uV rule is unchanged; amplitudes are calibrated to display reference before thresholding.'
-        rows.append(row)
-    return pd.DataFrame(rows)
 
 
-def _v26e_build_reference_match_audit(event_df, reference_df):
-    """V2.6F override: compare doctor targets against strict clean and discovery tiers."""
-    if reference_df is None or reference_df.empty:
-        return pd.DataFrame()
-    rows = []
-    for _, ref in reference_df.iterrows():
-        b = float(ref['bin_start_s'])
-        expected_label = str(ref['doctor_morphology_label'])
-        expected_count = int(ref['doctor_count'])
-        sub = event_df[event_df['guided_bin_start_s'].astype(float) == b] if event_df is not None and not event_df.empty else pd.DataFrame()
-        if sub.empty:
-            rows.append({
-                'source_wav': '', 'muscle': '', 'doctor_label': expected_label,
-                'doctor_time_start_s': b, 'doctor_time_end_s': b + 1.0, 'mapped_bin_start_s': b,
-                'expected_label': expected_label, 'expected_count': expected_count,
-                'pipeline_clean_count_for_expected_label': 0,
-                'pipeline_clean_plus_review_count_for_expected_label': 0,
-                'n_pipeline_events_in_window': 0,
-                'n_pipeline_events_cross_400uv_raw': 0,
-                'n_pipeline_events_cross_400uv_calibrated': 0,
-                'n_pipeline_clean_eligible': 0,
-                'n_pipeline_review_candidates': 0,
-                'match_status': 'Pipeline_Event_Missing',
-                'mismatch_reason': 'No events detected in this 1-second doctor bin',
-            })
-            continue
-        clean_mask = sub['doctor_clean_count_eligible'].astype(bool) if 'doctor_clean_count_eligible' in sub else sub.get('doctor_count_eligible', pd.Series(False, index=sub.index)).astype(bool)
-        review_mask = sub['doctor_review_count_candidate'].astype(bool) if 'doctor_review_count_candidate' in sub else pd.Series(False, index=sub.index)
-        clean_plus_review = clean_mask | review_mask
-        clean_label_sub = sub[(sub['doctor_morphology_label'].astype(str) == expected_label) & clean_mask]
-        discovery_label = sub['doctor_discovery_label'].astype(str) if 'doctor_discovery_label' in sub else sub['doctor_morphology_label'].astype(str)
-        discovery_label_sub = sub[(discovery_label == expected_label) & clean_plus_review]
-        raw_cross = sub[sub['crosses_400uv_raw'].astype(bool)] if 'crosses_400uv_raw' in sub else pd.DataFrame()
-        cal_cross = sub[sub['crosses_400uv_calibrated'].astype(bool)] if 'crosses_400uv_calibrated' in sub else sub[sub['crosses_400uv'].astype(bool)] if 'crosses_400uv' in sub else pd.DataFrame()
-        best = cal_cross.sort_values('doctor_calibrated_peak_to_peak_uv', ascending=False).head(1) if not cal_cross.empty and 'doctor_calibrated_peak_to_peak_uv' in cal_cross else pd.DataFrame()
-        clean_count = int(len(clean_label_sub))
-        discovery_count = int(len(discovery_label_sub))
-        if clean_count == expected_count:
-            status = 'Matched_Clean'
-            reason = ''
-        elif discovery_count == expected_count:
-            status = 'Matched_CleanPlusReview'
-            reason = 'Strict clean count differs, but clean+review discovery tier matches human reference count'
-        elif clean_count > expected_count:
-            status = 'Algorithm_OverHuman_CleanDiscovery'
-            reason = f'Algorithm found more clean {expected_label} events than human reference: clean={clean_count}, clean+review={discovery_count}, human={expected_count}. Not clamped.'
-        elif discovery_count > expected_count:
-            status = 'Algorithm_OverHuman_ReviewDiscovery'
-            reason = f'Algorithm found more clean+review {expected_label} candidates than human reference: clean={clean_count}, clean+review={discovery_count}, human={expected_count}. Not clamped.'
-        elif cal_cross.empty:
-            status = 'Detected_But_Below_Calibrated_400'
-            reason = 'Events exist, but none cross calibrated 400uV rule'
-        elif raw_cross.empty and not cal_cross.empty:
-            status = 'Recovered_By_Amplitude_Calibration_But_LabelGap'
-            reason = f'Calibration recovered threshold crossings, but {expected_label} clean={clean_count}, clean+review={discovery_count}, human={expected_count}'
-        elif discovery_count < expected_count:
-            status = 'Algorithm_UnderHuman_LabelOrDetectionGap'
-            reason = f'Algorithm found fewer {expected_label} candidates than human reference: clean={clean_count}, clean+review={discovery_count}, human={expected_count}'
-        else:
-            status = 'ReviewCandidateMismatch'
-            reason = 'Above-threshold events exist, but baseline/review gates or morphology labels differ'
-        rows.append({
-            'source_wav': event_df['source_wav'].iloc[0] if event_df is not None and not event_df.empty and 'source_wav' in event_df else '',
-            'muscle': event_df['muscle'].iloc[0] if event_df is not None and not event_df.empty and 'muscle' in event_df else '',
-            'doctor_label': expected_label,
-            'doctor_time_start_s': b,
-            'doctor_time_end_s': b + 1.0,
-            'mapped_bin_start_s': b,
-            'expected_label': expected_label,
-            'expected_count': expected_count,
-            'pipeline_clean_count_for_expected_label': clean_count,
-            'pipeline_clean_plus_review_count_for_expected_label': discovery_count,
-            'n_pipeline_events_in_window': int(len(sub)),
-            'n_pipeline_events_cross_400uv_raw': int(len(raw_cross)),
-            'n_pipeline_events_cross_400uv_calibrated': int(len(cal_cross)),
-            'n_pipeline_clean_eligible': int(clean_mask.sum()),
-            'n_pipeline_review_candidates': int(review_mask.sum()),
-            'pipeline_best_event_time_s': float(best['time_s'].iloc[0]) if not best.empty else np.nan,
-            'pipeline_best_event_amp_uv_raw': float(best['doctor_local_peak_to_peak_uv'].iloc[0]) if not best.empty and 'doctor_local_peak_to_peak_uv' in best else np.nan,
-            'pipeline_best_event_amp_uv_calibrated': float(best['doctor_calibrated_peak_to_peak_uv'].iloc[0]) if not best.empty and 'doctor_calibrated_peak_to_peak_uv' in best else np.nan,
-            'pipeline_best_event_label': str(best['raw_family'].iloc[0]) if not best.empty and 'raw_family' in best else '',
-            'pipeline_morphology_label': str(best['doctor_morphology_label'].iloc[0]) if not best.empty and 'doctor_morphology_label' in best else '',
-            'pipeline_discovery_label': str(best['doctor_discovery_label'].iloc[0]) if not best.empty and 'doctor_discovery_label' in best else '',
-            'match_status': status,
-            'mismatch_reason': reason,
-        })
-    return pd.DataFrame(rows)
 
 
-def write_v26e_doctor_morphology_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference='auto'):
-    """V2.6F writer. Keeps V2_6E compatibility filenames and adds V2_6F filenames."""
-    os.makedirs(output_dir, exist_ok=True)
-    event_df = _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
-    ref_df = _v26e_reference_counts(doctor_reference)
-    bin_df = _v26e_build_bin_counts(event_df, ref_df, cfg)
-    match_df = _v26e_build_reference_match_audit(event_df, ref_df)
-
-    # Compatibility names expected by current workflow.
-    event_path = os.path.join(output_dir, 'V2_6E_Doctor_Event_Morphology_Audit.csv')
-    bin_path = os.path.join(output_dir, 'V2_6E_Doctor_Bin_Morphology_Counts.csv')
-    match_path = os.path.join(output_dir, 'V2_6E_Reference_Match_Audit.csv')
-    manifest_path = os.path.join(output_dir, 'V2_6E_Run_Manifest.json')
-
-    # Explicit V2.6F names for provenance.
-    event_path_f = os.path.join(output_dir, 'V2_6F_Doctor_Event_Morphology_Audit.csv')
-    bin_path_f = os.path.join(output_dir, 'V2_6F_Doctor_Bin_Morphology_Counts.csv')
-    match_path_f = os.path.join(output_dir, 'V2_6F_Reference_Match_Audit.csv')
-    manifest_path_f = os.path.join(output_dir, 'V2_6F_Run_Manifest.json')
-
-    for pth in (event_path, event_path_f):
-        event_df.to_csv(pth, index=False)
-    for pth in (bin_path, bin_path_f):
-        bin_df.to_csv(pth, index=False)
-    for pth in (match_path, match_path_f):
-        match_df.to_csv(pth, index=False)
-
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    manifest = {
-        'pipeline_version': cfg.get('pipeline_version_label', 'V2.6F'),
-        'version_label': cfg.get('version_label', 'V2.6F Doctor Amplitude Calibration + Morphology Overlay'),
-        'source_wav': source_wav,
-        'muscle': muscle,
-        'recording_type': recording_type,
-        'sensitivity_uv': None if not np.isfinite(sensitivity_uv) else float(sensitivity_uv),
-        'roi_start_s': float(roi_start),
-        'roi_end_s': float(roi_end),
-        'guided_bins': [float(x) for x in (guided_bins or [])],
-        'doctor_reference': str(doctor_reference),
-        'doctor_targets': ref_df.to_dict('records') if ref_df is not None and not ref_df.empty else [],
-        'amp_threshold_uv': float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0)),
-        'amp_crossing_rule': cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs'),
-        'doctor_amp_calibration_factor': float(cfg.get('v26f_doctor_amp_calibration_factor', 1.0)),
-        'doctor_pre_ms': float(cfg.get('v26f_doctor_pre_ms', cfg.get('v26e_event_pre_ms', 12.0))),
-        'doctor_post_ms': float(cfg.get('v26f_doctor_post_ms', cfg.get('v26e_event_post_ms', 18.0))),
-        'doctor_baseline_min_score': float(cfg.get('v26e_baseline_recovery_min_score', 0.65)),
-        'algorithmic_discovery_policy': {
-            'human_reference_usage': 'audit_only_not_training_not_clamping',
-            'allow_algorithm_to_detect_more_than_human': True,
-            'hardcoded_visual_anchor_clamping': False,
-            'automatic_hardcoded_family_mapping': False,
-            'family_grouping_policy': 'signal_derived_clustering_score_only',
-            'doctor_counts_are_ground_truth_for_evaluation_only': True,
-            'above_400uv_extra_events_exported_as_discovery_candidates': True,
-        },
-        'count_tiers': {
-            'clean': 'crosses calibrated 400uV and baseline stable',
-            'review_candidate': 'crosses calibrated 400uV but baseline/clipping/manual review gate blocks strict clean count',
-            'clean_plus_review': 'algorithmic discovery tier for doctor review; not a final clinical count',
-        },
-        'timestamp_unix': int(time.time()),
-        'outputs': {
-            'event_morphology_audit': event_path,
-            'bin_morphology_counts': bin_path,
-            'reference_match_audit': match_path,
-            'event_morphology_audit_v26f': event_path_f,
-            'bin_morphology_counts_v26f': bin_path_f,
-            'reference_match_audit_v26f': match_path_f,
-        }
-    }
-    for pth in (manifest_path, manifest_path_f):
-        with open(pth, 'w', encoding='utf-8') as f:
-            json.dump(manifest, f, indent=2)
-    print(f"[V2.6F] Doctor morphology calibration outputs written to: {output_dir}")
-    print(f"[V2.6F] amp calibration factor={manifest['doctor_amp_calibration_factor']} | threshold={manifest['amp_threshold_uv']}uV | window={manifest['doctor_pre_ms']}ms/{manifest['doctor_post_ms']}ms")
-    return {
-        'event_df': event_df,
-        'bin_df': bin_df,
-        'match_df': match_df,
-        'manifest': manifest,
-        'paths': {
-            'event': event_path_f,
-            'bin': bin_path_f,
-            'match': match_path_f,
-            'manifest': manifest_path_f,
-            'event_compat': event_path,
-            'bin_compat': bin_path,
-            'match_compat': match_path,
-            'manifest_compat': manifest_path,
-        }
-    }
 
 
 # =============================================================================
@@ -12034,224 +6678,12 @@ CFG.update({
 })
 
 
-def _v26i_morphology_scores(feat, cfg):
-    """Compute V2.6I morphology evidence scores from the wider doctor envelope."""
-    env_phases = int(safe_float(feat.get('doctor_envelope_phases', feat.get('phases', 1)), 1))
-    env_turns = int(safe_float(feat.get('doctor_envelope_turns', feat.get('turns', 0)), 0))
-    env_density = safe_float(feat.get('doctor_envelope_turn_density_per_ms', feat.get('turn_density_per_ms', np.nan)), np.nan)
-    env_dur = safe_float(feat.get('doctor_envelope_duration_ms', feat.get('duration_ms', np.nan)), np.nan)
-    cal_ptp = safe_float(feat.get('doctor_calibrated_peak_to_peak_uv', np.nan), np.nan)
-
-    poly_strict = env_phases >= int(cfg.get('v26i_poly_phase_min', 5))
-    poly_review = (
-        env_phases >= int(cfg.get('v26i_poly_phase_review_min', 4))
-        and np.isfinite(env_dur) and env_dur >= float(cfg.get('v26i_poly_long_duration_ms', 12.0))
-        and np.isfinite(cal_ptp) and cal_ptp >= float(cfg.get('v26i_poly_high_amp_uv', 1000.0))
-    )
-
-    serr_strict = (
-        (env_turns >= int(cfg.get('v26i_serrated_turn_min', 5))
-         and np.isfinite(env_density)
-         and env_density >= float(cfg.get('v26i_serrated_turn_density_min_per_ms', 0.50)))
-        or (np.isfinite(env_density)
-            and env_density >= float(cfg.get('v26i_serrated_density_strong_min_per_ms', 0.75)))
-        or (env_turns >= 6 and np.isfinite(env_density) and env_density >= 0.35)
-    )
-    serr_review = (
-        env_turns >= int(cfg.get('v26i_serrated_turn_review_min', 4))
-        or (np.isfinite(env_density) and env_density >= 0.40)
-    )
-
-    return {
-        'env_phases': env_phases,
-        'env_turns': env_turns,
-        'env_turn_density': env_density,
-        'env_duration_ms': env_dur,
-        'calibrated_ptp_uv': cal_ptp,
-        'poly_strict': bool(poly_strict),
-        'poly_review': bool(poly_review),
-        'serrated_strict': bool(serr_strict),
-        'serrated_review': bool(serr_review),
-    }
 
 
-def _v26f_classify_from_features(feat, cfg):
-    """V2.6I override: calibrated amplitude retained; morphology labels made conservative."""
-    if feat.get('feature_status') != 'VALID':
-        return False, True, 'HighAmpReview', 'FeatureExtractionFailed', 'Feature extraction failed', 'Feature extraction failed'
-
-    if not bool(feat.get('crosses_400uv_calibrated', feat.get('crosses_400uv', False))):
-        return False, False, 'Below_400uV_NotAnalysed', 'Below_400uV_NotAnalysed', 'Below calibrated doctor 400uV threshold', 'Below calibrated doctor 400uV threshold'
-
-    s = _v26i_morphology_scores(feat, cfg)
-    cal_ptp = s['calibrated_ptp_uv']
-    high_amp_ldu_like = bool(np.isfinite(cal_ptp) and cal_ptp >= float(cfg.get('v26f_min_ldu_like_calibrated_ptp_uv', 400.0)))
-
-    if not high_amp_ldu_like:
-        discovery = 'HighAmpReview'
-        reason_core = f'above threshold by alternate rule but calibrated PTP not LDU-like: calibrated PTP={cal_ptp:.1f}uV'
-    elif s['poly_strict'] or s['poly_review']:
-        # Poly takes priority over serrated when phase/lobe evidence is strong.
-        discovery = 'LDU_Poly'
-        reason_core = (
-            f'V2.6I poly evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'phases={s["env_phases"]}, turns={s["env_turns"]}, '
-            f'duration={s["env_duration_ms"]:.2f}ms'
-        )
-    elif s['serrated_strict']:
-        discovery = 'LDU_Serrated'
-        reason_core = (
-            f'V2.6I strong serration evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'turns={s["env_turns"]}, density={s["env_turn_density"]:.3f}/ms, '
-            f'duration={s["env_duration_ms"]:.2f}ms'
-        )
-    else:
-        # Mild 2-3 turns and 3 phases are treated as ordinary LDU morphology;
-        # a review note can still surface weak serration evidence separately.
-        discovery = 'LDU'
-        weak = '; weak serration candidate retained for review' if s['serrated_review'] else ''
-        reason_core = (
-            f'V2.6I LDU: calibrated PTP={cal_ptp:.1f}uV crosses 400uV; '
-            f'phases={s["env_phases"]}, turns={s["env_turns"]}, '
-            f'density={s["env_turn_density"]:.3f}/ms{weak}'
-        )
-
-    clipping = bool(feat.get('clipping_flag', False))
-    baseline_stable = bool(feat.get('baseline_stable', False))
-    if clipping:
-        review = bool(cfg.get('v26f_count_clipped_as_review_candidate', True))
-        return False, review, 'HighAmpReview', discovery, 'Possible clipping/saturation; review manually', reason_core + '; clipping/saturation review'
-    if not baseline_stable:
-        review = bool(cfg.get('v26f_count_unstable_as_review_candidate', True))
-        return False, review, 'Excluded_UnstableBaseline', discovery, 'Crosses calibrated threshold but baseline/recovery is unstable', reason_core + '; unstable baseline review candidate'
-    return True, False, discovery, discovery, '', reason_core
 
 
-def _v26e_apply_fast_firing_modifier(event_rows, cfg):
-    """V2.6I override: mark fast-firing candidates, but do not force official label by default."""
-    by_key = {}
-    for idx, r in enumerate(event_rows):
-        if not (r.get('doctor_clean_count_eligible', False) or r.get('doctor_review_count_candidate', False)):
-            continue
-        if str(r.get('doctor_discovery_label')) != 'LDU':
-            continue
-        key = (float(r.get('guided_bin_start_s', np.nan)), _v26e_event_key_family(r))
-        by_key.setdefault(key, []).append(idx)
-
-    for key, idxs in by_key.items():
-        if len(idxs) < int(cfg.get('v26i_fast_firing_min_events_per_bin', 7)):
-            continue
-        times = sorted([float(event_rows[i].get('time_s', np.nan)) for i in idxs if np.isfinite(float(event_rows[i].get('time_s', np.nan)))])
-        if len(times) < 2:
-            continue
-        median_isi_ms = float(np.median(np.diff(times)) * 1000.0)
-        if median_isi_ms <= float(cfg.get('v26i_fast_firing_median_isi_ms_max', 150.0)):
-            for i in idxs:
-                event_rows[i]['firing_pattern_label'] = 'FastFiringCandidate'
-                event_rows[i]['doctor_fast_firing_candidate'] = True
-                event_rows[i]['doctor_label_reason'] = str(event_rows[i].get('doctor_label_reason', '')) + f'; V2.6I fast-firing candidate median_ISI={median_isi_ms:.1f}ms'
-                if bool(cfg.get('v26i_promote_fast_firing_to_label', False)):
-                    event_rows[i]['firing_pattern_label'] = 'FastFiring'
-                    event_rows[i]['doctor_morphology_label'] = 'LDU_FastFiring'
-                    event_rows[i]['doctor_discovery_label'] = 'LDU_FastFiring'
-    return event_rows
 
 
-def write_v26e_doctor_morphology_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference='auto'):
-    """V2.6I writer. Keeps V2_6E/V2_6F compatibility filenames and adds V2_6I names."""
-    os.makedirs(output_dir, exist_ok=True)
-    event_df = _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
-    ref_df = _v26e_reference_counts(doctor_reference)
-    bin_df = _v26e_build_bin_counts(event_df, ref_df, cfg)
-    match_df = _v26e_build_reference_match_audit(event_df, ref_df)
-
-    event_path = os.path.join(output_dir, 'V2_6E_Doctor_Event_Morphology_Audit.csv')
-    bin_path = os.path.join(output_dir, 'V2_6E_Doctor_Bin_Morphology_Counts.csv')
-    match_path = os.path.join(output_dir, 'V2_6E_Reference_Match_Audit.csv')
-    manifest_path = os.path.join(output_dir, 'V2_6E_Run_Manifest.json')
-
-    event_path_f = os.path.join(output_dir, 'V2_6F_Doctor_Event_Morphology_Audit.csv')
-    bin_path_f = os.path.join(output_dir, 'V2_6F_Doctor_Bin_Morphology_Counts.csv')
-    match_path_f = os.path.join(output_dir, 'V2_6F_Reference_Match_Audit.csv')
-    manifest_path_f = os.path.join(output_dir, 'V2_6F_Run_Manifest.json')
-
-    event_path_g = os.path.join(output_dir, 'V2_6I_Doctor_Event_Morphology_Audit.csv')
-    bin_path_g = os.path.join(output_dir, 'V2_6I_Doctor_Bin_Morphology_Counts.csv')
-    match_path_g = os.path.join(output_dir, 'V2_6I_Reference_Match_Audit.csv')
-    manifest_path_g = os.path.join(output_dir, 'V2_6V_Run_Manifest.json')
-
-    for pth in (event_path, event_path_f, event_path_g):
-        event_df.to_csv(pth, index=False)
-    for pth in (bin_path, bin_path_f, bin_path_g):
-        bin_df.to_csv(pth, index=False)
-    for pth in (match_path, match_path_f, match_path_g):
-        match_df.to_csv(pth, index=False)
-
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    manifest = {
-        'pipeline_version': cfg.get('pipeline_version_label', 'V2.6I'),
-        'version_label': cfg.get('version_label', 'V2.6I Algorithmic Discovery Overlay - No Hard-Coded Human Count Clamping'),
-        'source_wav': source_wav,
-        'muscle': muscle,
-        'recording_type': recording_type,
-        'sensitivity_uv': None if not np.isfinite(sensitivity_uv) else float(sensitivity_uv),
-        'roi_start_s': float(roi_start),
-        'roi_end_s': float(roi_end),
-        'guided_bins': [float(x) for x in (guided_bins or [])],
-        'doctor_reference': str(doctor_reference),
-        'doctor_targets': ref_df.to_dict('records') if ref_df is not None and not ref_df.empty else [],
-        'amp_threshold_uv': float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0)),
-        'amp_crossing_rule': cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs'),
-        'doctor_amp_calibration_factor': float(cfg.get('v26f_doctor_amp_calibration_factor', 1.0)),
-        'doctor_pre_ms': float(cfg.get('v26f_doctor_pre_ms', cfg.get('v26e_event_pre_ms', 12.0))),
-        'doctor_post_ms': float(cfg.get('v26f_doctor_post_ms', cfg.get('v26e_event_post_ms', 18.0))),
-        'doctor_baseline_min_score': float(cfg.get('v26e_baseline_recovery_min_score', 0.65)),
-        'morphology_calibration': {
-            'poly_phase_min': int(cfg.get('v26i_poly_phase_min', 5)),
-            'serrated_turn_min': int(cfg.get('v26i_serrated_turn_min', 5)),
-            'serrated_turn_density_min_per_ms': float(cfg.get('v26i_serrated_turn_density_min_per_ms', 0.50)),
-            'fast_firing_candidate_only': not bool(cfg.get('v26i_promote_fast_firing_to_label', False)),
-        },
-        'count_tiers': {
-            'clean': 'crosses calibrated 400uV and baseline stable',
-            'review_candidate': 'crosses calibrated 400uV but baseline/clipping/manual review gate blocks strict clean count',
-            'clean_plus_review': 'algorithmic discovery tier for doctor review; not a final clinical count',
-        },
-        'timestamp_unix': int(time.time()),
-        'outputs': {
-            'event_morphology_audit': event_path,
-            'bin_morphology_counts': bin_path,
-            'reference_match_audit': match_path,
-            'event_morphology_audit_v26f': event_path_f,
-            'bin_morphology_counts_v26f': bin_path_f,
-            'reference_match_audit_v26f': match_path_f,
-            'event_morphology_audit_v26i': event_path_g,
-            'bin_morphology_counts_v26i': bin_path_g,
-            'reference_match_audit_v26i': match_path_g,
-        }
-    }
-    for pth in (manifest_path, manifest_path_f, manifest_path_g):
-        with open(pth, 'w', encoding='utf-8') as f:
-            json.dump(manifest, f, indent=2)
-    print(f"[V2.6I] Doctor algorithmic discovery outputs written to: {output_dir}")
-    print(f"[V2.6I] amp factor={manifest['doctor_amp_calibration_factor']} | threshold={manifest['amp_threshold_uv']}uV | human_reference=audit_only | no_count_clamping=True")
-    return {
-        'event_df': event_df,
-        'bin_df': bin_df,
-        'match_df': match_df,
-        'manifest': manifest,
-        'paths': {
-            'event': event_path_g,
-            'bin': bin_path_g,
-            'match': match_path_g,
-            'manifest': manifest_path_g,
-            'event_compat': event_path,
-            'bin_compat': bin_path,
-            'match_compat': match_path,
-            'manifest_compat': manifest_path,
-        }
-    }
 
 
 
@@ -12450,187 +6882,10 @@ def _v26e_event_waveform_features(row, filt_roi, fs, cfg):
     }
 
 
-def _v26j_morphology_evidence(feat, cfg):
-    env_phases = int(safe_float(feat.get('doctor_envelope_phases', feat.get('phases', 1)), 1))
-    env_turns = int(safe_float(feat.get('doctor_envelope_turns', feat.get('turns', 0)), 0))
-    env_density = safe_float(feat.get('doctor_envelope_turn_density_per_ms', feat.get('turn_density_per_ms', np.nan)), np.nan)
-    cal_ptp = safe_float(feat.get('doctor_calibrated_peak_to_peak_uv', np.nan), np.nan)
-    env_dur = safe_float(feat.get('doctor_envelope_duration_ms', feat.get('duration_ms', np.nan)), np.nan)
-    serr_consensus = safe_float(feat.get('serration_consensus_score', 0.0), 0.0)
-    serr_max = safe_float(feat.get('serration_max_scale_score', 0.0), 0.0)
-    serr_agree = int(safe_float(feat.get('serration_scale_agreement_count', 0), 0))
-
-    ldu_floor = float(cfg.get('v26f_min_ldu_like_calibrated_ptp_uv', 400.0))
-    high_amp_ldu_like = bool(np.isfinite(cal_ptp) and cal_ptp >= ldu_floor)
-
-    poly_strict = bool(env_phases >= int(cfg.get('v26j_poly_phase_min', 5)))
-    poly_review = bool(
-        env_phases >= int(cfg.get('v26j_poly_review_phase_min', 4))
-        and np.isfinite(env_dur) and env_dur >= float(cfg.get('v26j_poly_long_duration_ms', 12.0))
-        and np.isfinite(cal_ptp) and cal_ptp >= float(cfg.get('v26j_poly_high_amp_uv', 1000.0))
-    )
-    # Require either (a) agreement across at least two doctor-relevant scales,
-    # or (b) strong envelope-level serration. This avoids promoting ordinary
-    # sharp LDU spikes to LDU_Serrated solely because one very short window has
-    # high turn density.
-    serrated_multiscale = bool(
-        serr_agree >= 2
-        and serr_consensus >= float(cfg.get('v26j_serrated_consensus_min', 0.55))
-    )
-    serrated_single_scale_with_envelope_support = bool(
-        serr_max >= float(cfg.get('v26j_serrated_single_scale_strong_min', 0.72))
-        and env_turns >= int(cfg.get('v26j_serrated_turn_min_by_scale', 3))
-        and np.isfinite(env_density)
-        and env_density >= float(cfg.get('v26j_serrated_density_min_per_ms', 0.45))
-    )
-    serrated_envelope_strong = bool(
-        env_turns >= int(cfg.get('v26i_serrated_turn_min', 5))
-        and np.isfinite(env_density)
-        and env_density >= float(cfg.get('v26i_serrated_turn_density_min_per_ms', 0.50))
-    )
-    serrated_strict = bool(serrated_multiscale or serrated_single_scale_with_envelope_support or serrated_envelope_strong)
-
-    return {
-        'env_phases': env_phases,
-        'env_turns': env_turns,
-        'env_turn_density': env_density,
-        'env_duration_ms': env_dur,
-        'calibrated_ptp_uv': cal_ptp,
-        'high_amp_ldu_like': high_amp_ldu_like,
-        'poly_strict': poly_strict,
-        'poly_review': poly_review,
-        'poly_candidate': bool(poly_strict or poly_review),
-        'serrated_strict': serrated_strict,
-        'serrated_candidate': bool(serrated_strict or serr_agree > 0),
-        'serration_consensus_score': serr_consensus,
-        'serration_max_scale_score': serr_max,
-        'serration_scale_agreement_count': serr_agree,
-    }
 
 
-def _v26j_classify_event(feat, cfg):
-    """Return a normalized morphology/count-tier dictionary for V2.6V."""
-    if feat.get('feature_status') != 'VALID':
-        return {
-            'primary_morphology_label': 'HighAmpReview',
-            'doctor_morphology_label': 'HighAmpReview',
-            'doctor_discovery_label': 'FeatureExtractionFailed',
-            'doctor_count_label': 'HighAmpReview',
-            'clean_eligible': False,
-            'review_candidate': True,
-            'count_tier': 'review_candidate',
-            'exclusion_reason': 'Feature extraction failed',
-            'reason': 'Feature extraction failed',
-            'morphology_modifier_label': '',
-        }
-
-    if not bool(feat.get('crosses_400uv_calibrated', feat.get('crosses_400uv', False))):
-        return {
-            'primary_morphology_label': 'Below_400uV_NotAnalysed',
-            'doctor_morphology_label': 'Below_400uV_NotAnalysed',
-            'doctor_discovery_label': 'Below_400uV_NotAnalysed',
-            'doctor_count_label': 'Below_400uV_NotAnalysed',
-            'clean_eligible': False,
-            'review_candidate': False,
-            'count_tier': 'not_counted',
-            'exclusion_reason': 'Below calibrated doctor 400uV threshold',
-            'reason': 'Below calibrated doctor 400uV threshold',
-            'morphology_modifier_label': '',
-        }
-
-    e = _v26j_morphology_evidence(feat, cfg)
-    cal_ptp = e['calibrated_ptp_uv']
-    high_amp = e['high_amp_ldu_like']
-
-    # V2.6V: serration is tested before poly because V2.6I over-assigned several
-    # serration-heavy review candidates to LDU_Poly. Poly evidence is still kept
-    # as a modifier where both forms are present.
-    modifiers = []
-    if high_amp and e['serrated_strict']:
-        primary = 'LDU_Serrated'
-        if e['poly_candidate']:
-            modifiers.append('PolyCandidate')
-        reason_core = (
-            f'V2.6V multi-scale serration evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'consensus={e["serration_consensus_score"]:.3f}, max_scale={e["serration_max_scale_score"]:.3f}, '
-            f'env_turns={e["env_turns"]}, env_density={e["env_turn_density"]:.3f}/ms'
-        )
-    elif high_amp and e['poly_candidate']:
-        primary = 'LDU_Poly'
-        reason_core = (
-            f'V2.6V poly-like evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'phases={e["env_phases"]}, turns={e["env_turns"]}, duration={e["env_duration_ms"]:.2f}ms'
-        )
-        if e['serrated_candidate']:
-            modifiers.append('SerratedCandidate')
-    elif high_amp:
-        primary = 'LDU'
-        if e['serrated_candidate']:
-            modifiers.append('SerratedCandidate')
-        reason_core = (
-            f'V2.6V LDU-like morphology: calibrated PTP={cal_ptp:.1f}uV crosses 400uV; '
-            f'phases={e["env_phases"]}, turns={e["env_turns"]}, '
-            f'serration_consensus={e["serration_consensus_score"]:.3f}'
-        )
-    elif e['serrated_candidate']:
-        primary = 'Serrated'
-        reason_core = (
-            f'V2.6V serrated-like contour but below LDU floor: calibrated PTP={cal_ptp:.1f}uV; '
-            f'consensus={e["serration_consensus_score"]:.3f}'
-        )
-    elif e['poly_candidate']:
-        primary = 'Poly'
-        reason_core = f'V2.6V polyphasic-like contour but below LDU floor: phases={e["env_phases"]}'
-    else:
-        primary = 'HighAmpReview'
-        reason_core = f'V2.6V above-threshold ambiguous morphology: calibrated PTP={cal_ptp:.1f}uV'
-
-    clipping = bool(feat.get('clipping_flag', False))
-    baseline_stable = bool(feat.get('baseline_stable', False))
-    if clipping:
-        tier = 'review_candidate'
-        clean = False
-        review = bool(cfg.get('v26f_count_clipped_as_review_candidate', True))
-        exclusion = 'Possible clipping/saturation; review manually'
-        reason = reason_core + '; clipping/saturation review candidate'
-    elif not baseline_stable:
-        tier = 'review_candidate'
-        clean = False
-        review = bool(cfg.get('v26f_count_unstable_as_review_candidate', True))
-        exclusion = 'Crosses calibrated threshold but baseline/recovery is unstable'
-        reason = reason_core + '; unstable baseline review candidate; morphology preserved'
-    else:
-        tier = 'clean'
-        clean = True
-        review = False
-        exclusion = ''
-        reason = reason_core
-
-    return {
-        'primary_morphology_label': primary,
-        'doctor_morphology_label': primary,
-        'doctor_discovery_label': primary,
-        'doctor_count_label': primary,
-        'clean_eligible': bool(clean),
-        'review_candidate': bool(review),
-        'count_tier': tier if (clean or review) else 'not_counted',
-        'exclusion_reason': exclusion,
-        'reason': reason,
-        'morphology_modifier_label': ';'.join(modifiers),
-    }
 
 
-def _v26f_classify_from_features(feat, cfg):
-    """V2.6V-compatible wrapper for older call sites."""
-    d = _v26j_classify_event(feat, cfg)
-    return (
-        bool(d['clean_eligible']),
-        bool(d['review_candidate']),
-        str(d['doctor_morphology_label']),
-        str(d['doctor_discovery_label']),
-        str(d['exclusion_reason']),
-        str(d['reason']),
-    )
 
 
 def _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end):
@@ -12767,39 +7022,6 @@ def _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
     return pd.DataFrame(rows)
 
 
-def _v26e_apply_fast_firing_modifier(event_rows, cfg):
-    """V2.6V: fast firing is a modifier/candidate unless explicit promotion is enabled."""
-    by_key = {}
-    for idx, r in enumerate(event_rows):
-        if not (r.get('doctor_clean_count_eligible', False) or r.get('doctor_review_count_candidate', False)):
-            continue
-        if str(r.get('primary_morphology_label', r.get('doctor_count_label', ''))) != 'LDU':
-            continue
-        key = (float(r.get('guided_bin_start_s', np.nan)), _v26e_event_key_family(r))
-        by_key.setdefault(key, []).append(idx)
-
-    for key, idxs in by_key.items():
-        if len(idxs) < int(cfg.get('v26j_fast_firing_min_events_per_bin', 7)):
-            continue
-        times = sorted([float(event_rows[i].get('time_s', np.nan)) for i in idxs if np.isfinite(float(event_rows[i].get('time_s', np.nan)))])
-        if len(times) < 2:
-            continue
-        median_isi_ms = float(np.median(np.diff(times)) * 1000.0)
-        if median_isi_ms <= float(cfg.get('v26j_fast_firing_median_isi_ms_max', 150.0)):
-            for i in idxs:
-                event_rows[i]['firing_pattern_label'] = 'FastFiringCandidate'
-                event_rows[i]['firing_modifier_label'] = 'FastFiringCandidate'
-                event_rows[i]['doctor_fast_firing_candidate'] = True
-                event_rows[i]['combined_discovery_label'] = 'LDU_FastFiringCandidate'
-                event_rows[i]['doctor_label_reason'] = str(event_rows[i].get('doctor_label_reason', '')) + f'; V2.6V fast-firing candidate median_ISI={median_isi_ms:.1f}ms'
-                if bool(cfg.get('v26j_promote_fast_firing_to_count_label', False)):
-                    event_rows[i]['firing_pattern_label'] = 'FastFiring'
-                    event_rows[i]['firing_modifier_label'] = 'FastFiring'
-                    event_rows[i]['doctor_count_label'] = 'LDU_FastFiring'
-                    event_rows[i]['doctor_morphology_label'] = 'LDU_FastFiring'
-                    event_rows[i]['doctor_discovery_label'] = 'LDU_FastFiring'
-                    event_rows[i]['combined_discovery_label'] = 'LDU_FastFiring'
-    return event_rows
 
 
 def _v26j_count_label_series(sub):
@@ -12999,116 +7221,6 @@ def _v26j_schema_validation(event_df):
     return result
 
 
-def write_v26e_doctor_morphology_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference='auto'):
-    """V2.6V writer with canonical output names only."""
-    os.makedirs(output_dir, exist_ok=True)
-    event_df = _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
-    ref_df = _v26e_reference_counts(doctor_reference)
-    run_id = cache.get('run_id', '') or f"v26j_{int(time.time())}"
-    if event_df is not None and not event_df.empty:
-        event_df['run_id'] = run_id
-    bin_df = _v26e_build_bin_counts(event_df, ref_df, cfg)
-    match_df = _v26e_build_reference_match_audit(event_df, ref_df)
-    if (match_df is None or getattr(match_df, 'empty', True)) and (ref_df is None or getattr(ref_df, 'empty', True)):
-        match_df = pd.DataFrame([{
-            'pipeline_version': cfg.get('pipeline_version_label', 'V2.6V'),
-            'audit_mode': 'algorithm_only_no_external_reference',
-            'doctor_reference': str(doctor_reference),
-            'doctor_target_total': 0,
-            'message': 'No external doctor/human reference supplied. Reference matching skipped; algorithmic detection and labelling were not clamped to human counts.',
-        }])
-    schema = _v26j_schema_validation(event_df)
-
-    event_path = os.path.join(output_dir, 'V2_6V_Doctor_Event_Morphology_Audit.csv')
-    bin_path = os.path.join(output_dir, 'V2_6V_Doctor_Bin_Morphology_Counts.csv')
-    match_path = os.path.join(output_dir, 'V2_6V_Reference_Match_Audit.csv')
-    manifest_path = os.path.join(output_dir, 'V2_6V_Run_Manifest.json')
-
-    event_df.to_csv(event_path, index=False)
-    bin_df.to_csv(bin_path, index=False)
-    match_df.to_csv(match_path, index=False)
-
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    manifest = {
-        'pipeline_version': cfg.get('pipeline_version_label', 'V2.6V'),
-        'version_label': cfg.get('version_label', 'V2.6V Strict Serration Gate + Fast-Firing Candidate Architecture'),
-        'run_id': run_id,
-        'source_wav': source_wav,
-        'muscle': muscle,
-        'recording_type': recording_type,
-        'sensitivity_uv': None if not np.isfinite(sensitivity_uv) else float(sensitivity_uv),
-        'roi_start_s': float(roi_start),
-        'roi_end_s': float(roi_end),
-        'guided_bins': [float(x) for x in (guided_bins or [])],
-        'doctor_reference': str(doctor_reference),
-        'doctor_targets': ref_df.to_dict('records') if ref_df is not None and not ref_df.empty else [],
-        'amp_threshold_uv': float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0)),
-        'amp_crossing_rule': cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs'),
-        'doctor_amp_calibration_factor': float(cfg.get('v26f_doctor_amp_calibration_factor', 1.0)),
-        'calibration_mode': 'display_reference_factor; clinical 400uV rule unchanged',
-        'doctor_pre_ms': float(cfg.get('v26f_doctor_pre_ms', cfg.get('v26e_event_pre_ms', 12.0))),
-        'doctor_post_ms': float(cfg.get('v26f_doctor_post_ms', cfg.get('v26e_event_post_ms', 18.0))),
-        'doctor_baseline_min_score': float(cfg.get('v26e_baseline_recovery_min_score', 0.65)),
-        'script_sha256': _v26j_file_sha256(),
-        'schema_validation': schema,
-        'morphology_architecture': {
-            'primary_morphology_label': 'LDU / LDU_Poly / LDU_Serrated / etc. Morphology is preserved even when count tier is review_candidate.',
-            'morphology_modifier_label': 'Secondary morphology evidence such as SerratedCandidate or PolyCandidate.',
-            'firing_modifier_label': 'FastFiringCandidate is a modifier by default, not forced into final count label.',
-            'doctor_count_label': 'Mutually exclusive label used for clean/review bin count columns.',
-            'combined_discovery_label': 'Composite candidate label such as LDU_FastFiringCandidate for audit.',
-            'doctor_count_tier': 'clean / review_candidate / not_counted',
-        },
-        'morphology_calibration': {
-            'serrated_scales_ms': [float(x) for x in cfg.get('v26j_serrated_scales_ms', (10.0, 15.0, 25.0))],
-            'serrated_consensus_min': float(cfg.get('v26j_serrated_consensus_min', 0.55)),
-            'serrated_single_scale_strong_min': float(cfg.get('v26j_serrated_single_scale_strong_min', 0.72)),
-            'poly_phase_min': int(cfg.get('v26j_poly_phase_min', 5)),
-            'fast_firing_candidate_only': not bool(cfg.get('v26j_promote_fast_firing_to_count_label', False)),
-        },
-        'algorithmic_discovery_policy': {
-            'human_reference_usage': 'audit_only_not_training_not_clamping',
-            'allow_algorithm_to_detect_more_than_human': True,
-            'hardcoded_visual_anchor_clamping': False,
-            'doctor_counts_are_ground_truth_for_evaluation_only': True,
-            'above_400uv_extra_events_exported_as_discovery_candidates': True,
-        },
-        'count_tiers': {
-            'clean': 'crosses calibrated 400uV and baseline stable',
-            'review_candidate': 'crosses calibrated 400uV but baseline/clipping/manual review gate blocks strict clean count; morphology is preserved',
-            'clean_plus_review': 'algorithmic discovery tier for doctor review; not a final clinical count',
-        },
-        'timestamp_unix': int(time.time()),
-        'canonical_outputs': {
-            'event_morphology_audit': event_path,
-            'bin_morphology_counts': bin_path,
-            'reference_match_audit': match_path,
-            'run_manifest': manifest_path,
-        },
-        'outputs': {
-            'event_morphology_audit_v26j': event_path,
-            'bin_morphology_counts_v26j': bin_path,
-            'reference_match_audit_v26j': match_path,
-            'run_manifest_v26j': manifest_path,
-        }
-    }
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(manifest, f, indent=2)
-    print(f"[V2.6V] Doctor morphology-label architecture outputs written to: {output_dir}")
-    print(f"[V2.6V] amp factor={manifest['doctor_amp_calibration_factor']} | threshold={manifest['amp_threshold_uv']}uV | morphology_preserved_in_review=True | schema_ok={schema.get('schema_ok')}")
-    return {
-        'event_df': event_df,
-        'bin_df': bin_df,
-        'match_df': match_df,
-        'manifest': manifest,
-        'paths': {
-            'event': event_path,
-            'bin': bin_path,
-            'match': match_path,
-            'manifest': manifest_path,
-        }
-    }
 
 
 # =============================================================================
@@ -13159,190 +7271,8 @@ CFG.update({
 })
 
 
-def _v26j_morphology_evidence(feat, cfg):
-    """V2.6V: stricter morphology evidence with serration requiring envelope support."""
-    env_phases = int(safe_float(feat.get('doctor_envelope_phases', feat.get('phases', 1)), 1))
-    env_turns = int(safe_float(feat.get('doctor_envelope_turns', feat.get('turns', 0)), 0))
-    env_density = safe_float(feat.get('doctor_envelope_turn_density_per_ms', feat.get('turn_density_per_ms', np.nan)), np.nan)
-    cal_ptp = safe_float(feat.get('doctor_calibrated_peak_to_peak_uv', np.nan), np.nan)
-    env_dur = safe_float(feat.get('doctor_envelope_duration_ms', feat.get('duration_ms', np.nan)), np.nan)
-    serr_consensus = safe_float(feat.get('serration_consensus_score', 0.0), 0.0)
-    serr_max = safe_float(feat.get('serration_max_scale_score', 0.0), 0.0)
-    serr_agree = int(safe_float(feat.get('serration_scale_agreement_count', 0), 0))
-
-    ldu_floor = float(cfg.get('v26f_min_ldu_like_calibrated_ptp_uv', 400.0))
-    high_amp_ldu_like = bool(np.isfinite(cal_ptp) and cal_ptp >= ldu_floor)
-
-    poly_strict = bool(env_phases >= int(cfg.get('v26k_poly_phase_min', 5)))
-    poly_review = bool(
-        env_phases >= int(cfg.get('v26k_poly_review_phase_min', 4))
-        and np.isfinite(env_dur) and env_dur >= float(cfg.get('v26k_poly_long_duration_ms', 12.0))
-        and np.isfinite(cal_ptp) and cal_ptp >= float(cfg.get('v26k_poly_high_amp_uv', 1000.0))
-    )
-
-    serrated_envelope_strict = bool(
-        env_turns >= int(cfg.get('v26k_serrated_env_turn_min', 5))
-        and np.isfinite(env_density)
-        and env_density >= float(cfg.get('v26k_serrated_env_density_min_per_ms', 0.50))
-        and serr_consensus >= float(cfg.get('v26k_serrated_consensus_min', 0.90))
-    )
-    serrated_high_turn_rescue = bool(
-        env_turns >= int(cfg.get('v26k_serrated_high_turn_min', 6))
-        and np.isfinite(env_density)
-        and env_density >= float(cfg.get('v26k_serrated_high_turn_density_min_per_ms', 0.30))
-        and serr_consensus >= float(cfg.get('v26k_serrated_high_turn_consensus_min', 0.70))
-    )
-    serrated_strict = bool(serrated_envelope_strict or serrated_high_turn_rescue)
-
-    serrated_candidate = bool(
-        serrated_strict
-        or (
-            env_turns >= int(cfg.get('v26k_serrated_candidate_turn_min', 3))
-            and np.isfinite(env_density)
-            and env_density >= float(cfg.get('v26k_serrated_candidate_density_min_per_ms', 0.45))
-            and serr_consensus >= float(cfg.get('v26k_serrated_candidate_consensus_min', 0.90))
-        )
-    )
-
-    return {
-        'env_phases': env_phases,
-        'env_turns': env_turns,
-        'env_turn_density': env_density,
-        'env_duration_ms': env_dur,
-        'calibrated_ptp_uv': cal_ptp,
-        'high_amp_ldu_like': high_amp_ldu_like,
-        'poly_strict': poly_strict,
-        'poly_review': poly_review,
-        'poly_candidate': bool(poly_strict or poly_review),
-        'serrated_strict': serrated_strict,
-        'serrated_candidate': serrated_candidate,
-        'serration_consensus_score': serr_consensus,
-        'serration_max_scale_score': serr_max,
-        'serration_scale_agreement_count': serr_agree,
-    }
 
 
-def _v26j_classify_event(feat, cfg):
-    """V2.6V: poly-first primary label, strict serration primary, candidate modifiers preserved."""
-    if feat.get('feature_status') != 'VALID':
-        return {
-            'primary_morphology_label': 'HighAmpReview',
-            'doctor_morphology_label': 'HighAmpReview',
-            'doctor_discovery_label': 'FeatureExtractionFailed',
-            'doctor_count_label': 'HighAmpReview',
-            'clean_eligible': False,
-            'review_candidate': True,
-            'count_tier': 'review_candidate',
-            'exclusion_reason': 'Feature extraction failed',
-            'reason': 'Feature extraction failed',
-            'morphology_modifier_label': '',
-        }
-
-    if not bool(feat.get('crosses_400uv_calibrated', feat.get('crosses_400uv', False))):
-        return {
-            'primary_morphology_label': 'Below_400uV_NotAnalysed',
-            'doctor_morphology_label': 'Below_400uV_NotAnalysed',
-            'doctor_discovery_label': 'Below_400uV_NotAnalysed',
-            'doctor_count_label': 'Below_400uV_NotAnalysed',
-            'clean_eligible': False,
-            'review_candidate': False,
-            'count_tier': 'not_counted',
-            'exclusion_reason': 'Below calibrated doctor 400uV threshold',
-            'reason': 'Below calibrated doctor 400uV threshold',
-            'morphology_modifier_label': '',
-        }
-
-    e = _v26j_morphology_evidence(feat, cfg)
-    cal_ptp = e['calibrated_ptp_uv']
-    high_amp = e['high_amp_ldu_like']
-    modifiers = []
-
-    # V2.6V priority: broad multi-phase/polyphasic-like evidence first, then
-    # strict serration, then LDU with optional review modifiers.
-    if high_amp and e['poly_strict']:
-        primary = 'LDU_Poly'
-        if e['serrated_candidate']:
-            modifiers.append('SerratedCandidate')
-        reason_core = (
-            f'V2.6V poly evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'phases={e["env_phases"]}, turns={e["env_turns"]}, '
-            f'duration={e["env_duration_ms"]:.2f}ms; serration retained only as modifier when present'
-        )
-    elif high_amp and e['serrated_strict']:
-        primary = 'LDU_Serrated'
-        if e['poly_candidate']:
-            modifiers.append('PolyCandidate')
-        reason_core = (
-            f'V2.6V strict serration evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'env_turns={e["env_turns"]}, env_density={e["env_turn_density"]:.3f}/ms, '
-            f'consensus={e["serration_consensus_score"]:.3f}'
-        )
-    elif high_amp and e['poly_review']:
-        primary = 'LDU_Poly'
-        if e['serrated_candidate']:
-            modifiers.append('SerratedCandidate')
-        reason_core = (
-            f'V2.6V poly-review evidence: calibrated PTP={cal_ptp:.1f}uV, '
-            f'phases={e["env_phases"]}, duration={e["env_duration_ms"]:.2f}ms'
-        )
-    elif high_amp:
-        primary = 'LDU'
-        if e['serrated_candidate']:
-            modifiers.append('SerratedCandidate')
-        if e['poly_candidate']:
-            modifiers.append('PolyCandidate')
-        reason_core = (
-            f'V2.6V LDU-like morphology: calibrated PTP={cal_ptp:.1f}uV crosses 400uV; '
-            f'phases={e["env_phases"]}, turns={e["env_turns"]}, '
-            f'env_density={e["env_turn_density"]:.3f}/ms, '
-            f'serration_consensus={e["serration_consensus_score"]:.3f}'
-        )
-    elif e['serrated_candidate']:
-        primary = 'Serrated'
-        reason_core = (
-            f'V2.6V serrated-like contour below LDU floor: calibrated PTP={cal_ptp:.1f}uV; '
-            f'consensus={e["serration_consensus_score"]:.3f}'
-        )
-    elif e['poly_candidate']:
-        primary = 'Poly'
-        reason_core = f'V2.6V polyphasic-like contour below LDU floor: phases={e["env_phases"]}'
-    else:
-        primary = 'HighAmpReview'
-        reason_core = f'V2.6V above-threshold ambiguous morphology: calibrated PTP={cal_ptp:.1f}uV'
-
-    clipping = bool(feat.get('clipping_flag', False))
-    baseline_stable = bool(feat.get('baseline_stable', False))
-    if clipping:
-        tier = 'review_candidate'
-        clean = False
-        review = bool(cfg.get('v26f_count_clipped_as_review_candidate', True))
-        exclusion = 'Possible clipping/saturation; review manually'
-        reason = reason_core + '; clipping/saturation review candidate; morphology preserved'
-    elif not baseline_stable:
-        tier = 'review_candidate'
-        clean = False
-        review = bool(cfg.get('v26f_count_unstable_as_review_candidate', True))
-        exclusion = 'Crosses calibrated threshold but baseline/recovery is unstable'
-        reason = reason_core + '; unstable baseline review candidate; morphology preserved'
-    else:
-        tier = 'clean'
-        clean = True
-        review = False
-        exclusion = ''
-        reason = reason_core
-
-    return {
-        'primary_morphology_label': primary,
-        'doctor_morphology_label': primary,
-        'doctor_discovery_label': primary,
-        'doctor_count_label': primary,
-        'clean_eligible': bool(clean),
-        'review_candidate': bool(review),
-        'count_tier': tier if (clean or review) else 'not_counted',
-        'exclusion_reason': exclusion,
-        'reason': reason,
-        'morphology_modifier_label': ';'.join([m for m in modifiers if m]),
-    }
 
 
 def _v26e_apply_fast_firing_modifier(event_rows, cfg):
@@ -13413,30 +7343,6 @@ def _v26v_is_countable_row(row):
     return bool(row.get('doctor_clean_count_eligible', False)) or bool(row.get('doctor_review_count_candidate', False))
 
 
-def _v26v_candidate_promoted_label(row, cfg=CFG):
-    """Audit-only candidate promotion. Does not replace strict_count_label."""
-    base = str(row.get('doctor_count_label') or row.get('doctor_morphology_label') or '').strip()
-    if not base:
-        return ''
-    if not _v26v_is_countable_row(row):
-        return base
-    mods = str(row.get('morphology_modifier_label', '') or '')
-    firing = str(row.get('firing_modifier_label', '') or row.get('firing_pattern_label', '') or '')
-
-    # Fast firing remains a firing modifier by default; do not force it into the
-    # official morphology count label because nearby LDU trains can also be fast.
-    if 'FastFiringCandidate' in firing and base == 'LDU':
-        return 'LDU_FastFiringCandidate'
-
-    # Candidate morphology promotions are audit-only. Preserve an already-primary
-    # poly label unless the user explicitly disables this safeguard.
-    if base == 'LDU' and 'SerratedCandidate' in mods and bool(cfg.get('v26v_candidate_promote_ldu_serrated', True)):
-        return 'LDU_Serrated'
-    if base == 'LDU' and 'PolyCandidate' in mods and bool(cfg.get('v26v_candidate_promote_ldu_poly', True)):
-        return 'LDU_Poly'
-    if base == 'LDU_Poly' and 'SerratedCandidate' in mods and not bool(cfg.get('v26v_preserve_poly_primary_over_serrated_candidate', True)):
-        return 'LDU_Serrated'
-    return base
 
 
 def _v26v_modee_plot_label_from_event_row(row, cfg=CFG):
@@ -13475,33 +7381,8 @@ def _v26v_modee_plot_label_from_event_row(row, cfg=CFG):
     return main
 
 
-def _v26v_add_candidate_columns(event_df, cfg=CFG):
-    if event_df is None or event_df.empty:
-        return event_df
-    df = event_df.copy()
-    df['strict_count_label'] = df.get('doctor_count_label', pd.Series('', index=df.index)).astype(str)
-    df['candidate_promoted_label'] = df.apply(lambda r: _v26v_candidate_promoted_label(r, cfg), axis=1)
-    df['candidate_promoted_is_changed'] = df['candidate_promoted_label'].astype(str) != df['strict_count_label'].astype(str)
-    df['modee_doctor_morphology_plot_label'] = df.apply(lambda r: _v26v_modee_plot_label_from_event_row(r, cfg), axis=1)
-    df['modee_doctor_morphology_overlay_enabled'] = bool(cfg.get('v26v_modee_doctor_morphology_overlay', True))
-    df['candidate_promotion_reason'] = df.apply(_v26v_candidate_reason, axis=1)
-    return df
 
 
-def _v26v_candidate_reason(row):
-    strict = str(row.get('strict_count_label', row.get('doctor_count_label', '')))
-    cand = str(row.get('candidate_promoted_label', strict))
-    mods = str(row.get('morphology_modifier_label', '') or '')
-    firing = str(row.get('firing_modifier_label', '') or row.get('firing_pattern_label', '') or '')
-    if cand == strict:
-        return 'No candidate promotion; strict V2.6K count label retained.'
-    if cand == 'LDU_FastFiringCandidate':
-        return 'FastFiringCandidate modifier detected; audit-only firing candidate label added, not final morphology promotion.'
-    if cand == 'LDU_Serrated':
-        return 'SerratedCandidate modifier detected on LDU-like event; audit-only candidate-promoted morphology label.'
-    if cand == 'LDU_Poly':
-        return 'PolyCandidate modifier detected on LDU-like event; audit-only candidate-promoted morphology label.'
-    return f'Candidate-promoted audit label changed from {strict} to {cand}; modifiers={mods}; firing={firing}'
 
 
 def _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end):
@@ -13510,86 +7391,8 @@ def _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
     return _v26v_add_candidate_columns(df, cfg)
 
 
-def _v26e_build_bin_counts(event_df, reference_df, cfg):
-    """V2.6V bin counts: preserve V2.6K strict counts and add candidate-promoted counts."""
-    base = _v26k_build_bin_counts(event_df, reference_df, cfg)
-    if event_df is None or event_df.empty or base is None or base.empty:
-        return base
-    labels = ['LDU', 'LDU_FastFiring', 'LDU_FastFiringCandidate', 'LDU_Poly', 'LDU_Serrated', 'Poly', 'Serrated', 'HighAmpReview']
-    rows = []
-    for _, row in base.iterrows():
-        r = row.to_dict()
-        b = float(r.get('bin_start_s'))
-        sub = event_df[event_df['guided_bin_start_s'].astype(float) == b]
-        clean_mask = sub['doctor_clean_count_eligible'].astype(bool) if 'doctor_clean_count_eligible' in sub else pd.Series(False, index=sub.index)
-        review_mask = sub['doctor_review_count_candidate'].astype(bool) if 'doctor_review_count_candidate' in sub else pd.Series(False, index=sub.index)
-        cpr_mask = clean_mask | review_mask
-        cand_labels = sub.get('candidate_promoted_label', sub.get('doctor_count_label', pd.Series('', index=sub.index))).astype(str)
-        strict_labels = sub.get('strict_count_label', sub.get('doctor_count_label', pd.Series('', index=sub.index))).astype(str)
-        for lab in labels:
-            r[f'v26v_candidate_{lab}_clean_count'] = int(((cand_labels == lab) & clean_mask).sum())
-            r[f'v26v_candidate_{lab}_review_candidate_count'] = int(((cand_labels == lab) & review_mask).sum())
-            r[f'v26v_candidate_{lab}_clean_plus_review_count'] = int(((cand_labels == lab) & cpr_mask).sum())
-            r[f'v26v_strict_{lab}_clean_plus_review_count'] = int(((strict_labels == lab) & cpr_mask).sum())
-        r['v26v_candidate_promoted_changed_count'] = int((sub.get('candidate_promoted_is_changed', pd.Series(False, index=sub.index))).astype(bool).sum())
-        r['v26v_modee_overlay_labelled_count'] = int(sub.get('modee_doctor_morphology_plot_label', pd.Series('', index=sub.index)).astype(str).ne('').sum())
-        if reference_df is not None and not reference_df.empty:
-            ref_sub = reference_df[reference_df['bin_start_s'].astype(float) == b]
-            for lab in ['LDU', 'LDU_FastFiring', 'LDU_Poly', 'LDU_Serrated']:
-                d = int(ref_sub.loc[ref_sub['doctor_morphology_label'] == lab, 'doctor_count'].sum()) if not ref_sub.empty else 0
-                # For doctor LDU_FastFiring, candidate layer can be represented by LDU_FastFiringCandidate.
-                if lab == 'LDU_FastFiring':
-                    cand_n = int(((cand_labels == 'LDU_FastFiringCandidate') & cpr_mask).sum()) + int(((cand_labels == 'LDU_FastFiring') & cpr_mask).sum())
-                else:
-                    cand_n = int(((cand_labels == lab) & cpr_mask).sum())
-                r[f'v26v_candidate_delta_{lab}'] = cand_n - d
-                r[f'v26v_candidate_{lab}_doctor_count'] = d
-        r['notes'] = 'V2.6V: strict V2.6K labels are preserved; candidate-promoted labels are audit-only; Mode E can display doctor-morphology overlay while Mode A remains raw.'
-        rows.append(r)
-    return pd.DataFrame(rows)
 
 
-def _v26e_build_reference_match_audit(event_df, reference_df):
-    """V2.6V comparison: strict count, clean+review, and candidate-promoted layers."""
-    base = _v26k_build_reference_match_audit(event_df, reference_df)
-    if base is None or base.empty or event_df is None or event_df.empty or reference_df is None or reference_df.empty:
-        return base
-    out = base.copy()
-    cand_counts = []
-    cand_statuses = []
-    cand_reasons = []
-    for _, ref in reference_df.iterrows():
-        b = float(ref['bin_start_s'])
-        expected_label = str(ref['doctor_morphology_label'])
-        expected_count = int(ref['doctor_count'])
-        sub = event_df[event_df['guided_bin_start_s'].astype(float) == b]
-        if sub.empty:
-            cand_counts.append(0)
-            cand_statuses.append('CandidateLayer_NoPipelineEvents')
-            cand_reasons.append('No events in this bin.')
-            continue
-        clean = sub['doctor_clean_count_eligible'].astype(bool) if 'doctor_clean_count_eligible' in sub else pd.Series(False, index=sub.index)
-        review = sub['doctor_review_count_candidate'].astype(bool) if 'doctor_review_count_candidate' in sub else pd.Series(False, index=sub.index)
-        cpr = clean | review
-        cand_labels = sub.get('candidate_promoted_label', sub.get('doctor_count_label', pd.Series('', index=sub.index))).astype(str)
-        if expected_label == 'LDU_FastFiring':
-            n = int(((cand_labels == 'LDU_FastFiringCandidate') & cpr).sum()) + int(((cand_labels == 'LDU_FastFiring') & cpr).sum())
-        else:
-            n = int(((cand_labels == expected_label) & cpr).sum())
-        cand_counts.append(n)
-        if n == expected_count:
-            cand_statuses.append('Matched_CandidatePromoted')
-            cand_reasons.append('Candidate-promoted audit layer matches doctor count; strict label remains separately preserved.')
-        elif n > expected_count:
-            cand_statuses.append('CandidatePromoted_OverHuman')
-            cand_reasons.append(f'Candidate-promoted audit layer exceeds doctor count: candidate={n}, human={expected_count}. Not clamped.')
-        else:
-            cand_statuses.append('CandidatePromoted_UnderHuman')
-            cand_reasons.append(f'Candidate-promoted audit layer remains below doctor count: candidate={n}, human={expected_count}.')
-    out['v26v_candidate_promoted_count_for_expected_label'] = cand_counts[:len(out)]
-    out['v26v_candidate_promoted_match_status'] = cand_statuses[:len(out)]
-    out['v26v_candidate_promoted_reason'] = cand_reasons[:len(out)]
-    return out
 
 
 def _v26j_schema_validation(event_df):
@@ -13604,168 +7407,8 @@ def _v26j_schema_validation(event_df):
     return result
 
 
-def _v26v_attach_doctor_morphology_overlay_to_modee_rows(table_modee, cache, cfg=CFG):
-    """Attach doctor morphology labels to Mode E plotting rows. Mode A is untouched."""
-    if table_modee is None:
-        return table_modee
-    if not bool(cfg.get('v26v_modee_doctor_morphology_overlay', True)):
-        return table_modee
-    doctor_rows = cache.get('validation_v26e_doctor_event_morphology') or cache.get('validation_v26v_doctor_event_morphology') or []
-    if not doctor_rows:
-        print('  [V2.6V WARNING] Doctor morphology rows not found in cache. Run doctor stage before plot stage for Mode E overlay.')
-        return table_modee
-    by_event = {str(r.get('event_id', '')).strip(): r for r in doctor_rows if str(r.get('event_id', '')).strip()}
-    out = []
-    overlay_count = 0
-    for r0 in table_modee:
-        r = dict(r0)
-        eid = str(r.get('event_id', '')).strip()
-        d = by_event.get(eid)
-        if d:
-            plot_label = str(d.get('modee_doctor_morphology_plot_label', '') or '').strip()
-            if not plot_label:
-                # Backward-compatible fallback when plotting from a V2.6K cache: compute
-                # V2.6V audit-only labels from the stored doctor morphology row.
-                dd = dict(d)
-                if 'strict_count_label' not in dd:
-                    dd['strict_count_label'] = dd.get('doctor_count_label', dd.get('doctor_morphology_label', ''))
-                if 'candidate_promoted_label' not in dd:
-                    dd['candidate_promoted_label'] = _v26v_candidate_promoted_label(dd, cfg)
-                plot_label = _v26v_modee_plot_label_from_event_row(dd, cfg)
-                d = dd
-            if plot_label:
-                # Store doctor overlay metadata for marker tables/audits.
-                r['v26v_modee_doctor_overlay_label'] = plot_label
-                r['v26v_strict_count_label'] = d.get('strict_count_label', d.get('doctor_count_label', ''))
-                r['v26v_candidate_promoted_label'] = d.get('candidate_promoted_label', '')
-                r['v26v_doctor_count_tier'] = d.get('doctor_count_tier', '')
-                r['v26v_doctor_label_reason'] = d.get('doctor_label_reason', '')
-                r['v26v_doctor_calibrated_peak_to_peak_uv'] = d.get('doctor_calibrated_peak_to_peak_uv', '')
-                r['v26v_doctor_clean_count_eligible'] = d.get('doctor_clean_count_eligible', '')
-                r['v26v_doctor_review_count_candidate'] = d.get('doctor_review_count_candidate', '')
-                # Existing plot label selector reads these fields first in clinical mode.
-                r['v21_display_label'] = plot_label
-                r['display_label'] = plot_label
-                r['presentation_label'] = plot_label
-                r['V22L_ModeE_Display_Row'] = plot_label
-                r['V22H_ModeE_Label'] = plot_label
-                r['V22L_ModeE_Visible'] = True
-                r['v22h_modee_visible'] = True
-                overlay_count += 1
-        out.append(r)
-    print(f'  -> V2.6V Mode E doctor-morphology overlay attached to {overlay_count} plotted/countable events')
-    return out
 
 
-def write_v26e_doctor_morphology_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference='auto'):
-    """V2.6V writer with canonical V2_6V output names."""
-    os.makedirs(output_dir, exist_ok=True)
-    event_df = _v26e_build_event_morphology_df(cache, cfg, guided_bins, roi_start, roi_end)
-    ref_df = _v26e_reference_counts(doctor_reference)
-    run_id = cache.get('run_id', '') or f"v26v_{int(time.time())}"
-    if event_df is not None and not event_df.empty:
-        event_df['run_id'] = run_id
-    bin_df = _v26e_build_bin_counts(event_df, ref_df, cfg)
-    match_df = _v26e_build_reference_match_audit(event_df, ref_df)
-    if (match_df is None or getattr(match_df, 'empty', True)) and (ref_df is None or getattr(ref_df, 'empty', True)):
-        match_df = pd.DataFrame([{
-            'pipeline_version': cfg.get('pipeline_version_label', 'V2.6V'),
-            'audit_mode': 'algorithm_only_no_external_reference',
-            'doctor_reference': str(doctor_reference),
-            'doctor_target_total': 0,
-            'message': 'No external doctor/human reference supplied. Reference matching skipped; algorithmic detection and labelling were not clamped to human counts.',
-        }])
-    schema = _v26j_schema_validation(event_df)
-
-    event_path = os.path.join(output_dir, 'V2_6V_Doctor_Event_Morphology_Audit.csv')
-    bin_path = os.path.join(output_dir, 'V2_6V_Doctor_Bin_Morphology_Counts.csv')
-    match_path = os.path.join(output_dir, 'V2_6V_Reference_Match_Audit.csv')
-    manifest_path = os.path.join(output_dir, 'V2_6V_Run_Manifest.json')
-
-    event_df.to_csv(event_path, index=False)
-    bin_df.to_csv(bin_path, index=False)
-    match_df.to_csv(match_path, index=False)
-
-    source_wav = cache.get('source_wav', '')
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    manifest = {
-        'pipeline_version': cfg.get('pipeline_version_label', 'V2.6V'),
-        'version_label': cfg.get('version_label', 'V2.6V Mode E Doctor-Morphology Overlay + Candidate-Promoted Audit Layer'),
-        'run_id': run_id,
-        'source_wav': source_wav,
-        'muscle': muscle,
-        'recording_type': recording_type,
-        'sensitivity_uv': None if not np.isfinite(sensitivity_uv) else float(sensitivity_uv),
-        'roi_start_s': float(roi_start),
-        'roi_end_s': float(roi_end),
-        'guided_bins': [float(x) for x in (guided_bins or [])],
-        'doctor_reference': str(doctor_reference),
-        'doctor_targets': ref_df.to_dict('records') if ref_df is not None and not ref_df.empty else [],
-        'amp_threshold_uv': float(cfg.get('v26e_doctor_amp_threshold_uv', 400.0)),
-        'amp_crossing_rule': cfg.get('v26e_amp_crossing_rule', 'ptp_or_abs'),
-        'doctor_amp_calibration_factor': float(cfg.get('v26f_doctor_amp_calibration_factor', 1.0)),
-        'calibration_mode': 'display_reference_factor; clinical 400uV rule unchanged',
-        'doctor_pre_ms': float(cfg.get('v26f_doctor_pre_ms', cfg.get('v26e_event_pre_ms', 12.0))),
-        'doctor_post_ms': float(cfg.get('v26f_doctor_post_ms', cfg.get('v26e_event_post_ms', 18.0))),
-        'doctor_baseline_min_score': float(cfg.get('v26e_baseline_recovery_min_score', 0.65)),
-        'script_sha256': _v26j_file_sha256(),
-        'schema_validation': schema,
-        'v26v_modee_plot_overlay': {
-            'enabled': bool(cfg.get('v26v_modee_doctor_morphology_overlay', True)),
-            'mode_a_policy': 'Mode A remains raw/forensic and is not relabelled.',
-            'mode_e_policy': 'Mode E marker labels remain original motor-unit/cluster labels; algorithm morphology appears only in the bottom footer/count summary and marker-table metadata.',
-            'review_suffix': '* means review_candidate: crosses calibrated 400uV but needs manual review because baseline/clipping gate was not clean.',
-        },
-        'v26v_candidate_promoted_audit_layer': {
-            'strict_count_label': 'Preserved conservative V2.6K doctor_count_label.',
-            'candidate_promoted_label': 'Audit-only label that promotes LDU+SerratedCandidate or LDU+PolyCandidate; fast firing remains candidate-only by default.',
-            'not_clamped_to_human': True,
-            'human_reference_usage': 'audit_only_not_training_not_clamping',
-        },
-        'morphology_architecture': {
-            'primary_morphology_label': 'Strict morphology class from waveform evidence.',
-            'morphology_modifier_label': 'Secondary morphology evidence such as SerratedCandidate or PolyCandidate.',
-            'firing_modifier_label': 'FastFiringCandidate is a modifier by default, not forced into final morphology label.',
-            'doctor_count_label': 'Strict mutually exclusive count label.',
-            'candidate_promoted_label': 'Audit-only candidate-aware label for mismatch analysis and Mode E overlay.',
-            'combined_discovery_label': 'Composite candidate label such as LDU_FastFiringCandidate for audit.',
-            'doctor_count_tier': 'clean / review_candidate / not_counted',
-        },
-        'count_tiers': {
-            'clean': 'crosses calibrated 400uV and baseline stable',
-            'review_candidate': 'crosses calibrated 400uV but baseline/clipping/manual review gate blocks strict clean count; morphology is preserved',
-            'clean_plus_review': 'algorithmic discovery tier for doctor review; not a final clinical count',
-        },
-        'timestamp_unix': int(time.time()),
-        'canonical_outputs': {
-            'event_morphology_audit': event_path,
-            'bin_morphology_counts': bin_path,
-            'reference_match_audit': match_path,
-            'run_manifest': manifest_path,
-        },
-        'outputs': {
-            'event_morphology_audit_v26v': event_path,
-            'bin_morphology_counts_v26v': bin_path,
-            'reference_match_audit_v26v': match_path,
-            'run_manifest_v26v': manifest_path,
-        }
-    }
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(manifest, f, indent=2)
-    print(f"[V2.6V] Doctor morphology + candidate-promoted audit outputs written to: {output_dir}")
-    print(f"[V2.6V] amp factor={manifest['doctor_amp_calibration_factor']} | threshold={manifest['amp_threshold_uv']}uV | ModeEOverlay={manifest['v26v_modee_plot_overlay']['enabled']} | schema_ok={schema.get('schema_ok')}")
-    return {
-        'event_df': event_df,
-        'bin_df': bin_df,
-        'match_df': match_df,
-        'manifest': manifest,
-        'paths': {
-            'event': event_path,
-            'bin': bin_path,
-            'match': match_path,
-            'manifest': manifest_path,
-        }
-    }
 
 
 # =============================================================================
@@ -14363,253 +8006,12 @@ def _v26v_modee_morphology_count_summary_from_rows(rows):
     return 'Algorithm morphology count, this Mode E bin — ' + ' | '.join(parts) + ' | no human-count clamp'
 
 
-def _v26v_modee_morphology_footer_count_rows(rows, bin_start_s=None, bin_end_s=None):
-    """Return per-bin morphology footer counts as CSV-ready rows.
-
-    This is display/audit metadata only. It does not change detection, thresholding,
-    clustering, strict labels, candidate labels, or doctor-reference matching.
-    """
-    counts = {}
-    fast = {'clean': 0, 'review_candidate': 0}
-    for r in (rows or []):
-        clean = _v26v_bool(r.get('v26v_doctor_clean_count_eligible', r.get('doctor_clean_count_eligible', False)))
-        review = _v26v_bool(r.get('v26v_doctor_review_count_candidate', r.get('doctor_review_count_candidate', False)))
-        if not (clean or review):
-            continue
-        label = _v26v_count_footer_label_from_row(r)
-        if not label or label in ('Below_400uV_NotAnalysed', 'Excluded_UnstableBaseline'):
-            alt = str(r.get('v26v_candidate_promoted_label', '') or r.get('candidate_promoted_label', '') or '').strip()
-            if alt and alt not in ('Below_400uV_NotAnalysed', 'Excluded_UnstableBaseline'):
-                label = alt
-            else:
-                continue
-        d = counts.setdefault(label, {'clean': 0, 'review_candidate': 0})
-        if clean:
-            d['clean'] += 1
-        elif review:
-            d['review_candidate'] += 1
-        firing = str(r.get('firing_modifier_label', '') or r.get('firing_pattern_label', '') or r.get('v26v_firing_modifier_label', '') or '')
-        if 'FastFiringCandidate' in firing:
-            if clean:
-                fast['clean'] += 1
-            elif review:
-                fast['review_candidate'] += 1
-
-    def pretty(lbl):
-        return {
-            'LDU_Poly': 'LDU+Poly',
-            'LDU_Serrated': 'LDU+Serrated',
-            'LDU_FastFiring': 'LDU+FastFiring',
-            'HighAmpReview': 'HighAmpReview',
-        }.get(lbl, lbl)
-
-    rows_out = []
-    order = ['LDU', 'LDU_Poly', 'LDU_Serrated', 'Poly', 'Serrated', 'HighAmpReview']
-    labels = [x for x in order if x in counts] + [x for x in sorted(counts) if x not in order]
-    for lbl in labels:
-        c = int(counts[lbl].get('clean', 0))
-        rv = int(counts[lbl].get('review_candidate', 0))
-        rows_out.append({
-            'bin_start_s': None if bin_start_s is None else float(bin_start_s),
-            'bin_end_s': None if bin_end_s is None else float(bin_end_s),
-            'footer_category': pretty(lbl),
-            'algorithm_label': lbl,
-            'clean_count': c,
-            'review_candidate_count': rv,
-            'clean_plus_review_count': c + rv,
-            'policy': 'algorithm_only_no_human_clamp',
-        })
-    if fast['clean'] or fast['review_candidate']:
-        c = int(fast['clean'])
-        rv = int(fast['review_candidate'])
-        rows_out.append({
-            'bin_start_s': None if bin_start_s is None else float(bin_start_s),
-            'bin_end_s': None if bin_end_s is None else float(bin_end_s),
-            'footer_category': 'FastFiringCandidate modifier',
-            'algorithm_label': 'FastFiringCandidate_modifier_only',
-            'clean_count': c,
-            'review_candidate_count': rv,
-            'clean_plus_review_count': c + rv,
-            'policy': 'modifier_only_not_primary_morphology',
-        })
-    if not rows_out:
-        rows_out.append({
-            'bin_start_s': None if bin_start_s is None else float(bin_start_s),
-            'bin_end_s': None if bin_end_s is None else float(bin_end_s),
-            'footer_category': 'No countable morphology rows',
-            'algorithm_label': 'None',
-            'clean_count': 0,
-            'review_candidate_count': 0,
-            'clean_plus_review_count': 0,
-            'policy': 'algorithm_only_no_human_clamp',
-        })
-    return rows_out
 
 
-def _v26v_write_modee_morphology_footer_counts_csv(out_path, visible_rows, bin_start_s, bin_end_s):
-    try:
-        if not bool(CFG.get('v26v_modee_export_morphology_footer_counts_csv', True)):
-            return None
-        base = os.path.splitext(out_path)[0]
-        base = base.replace('_FIXED', '').replace('_OVERFLOW', '')
-        csv_path = base + '_MORPHOLOGY_FOOTER_COUNTS.csv'
-        pd.DataFrame(_v26v_modee_morphology_footer_count_rows(visible_rows, bin_start_s, bin_end_s)).to_csv(csv_path, index=False)
-        return csv_path
-    except Exception as e:
-        print(f'  [V2.6V WARNING] Could not write Mode E morphology footer-count CSV: {e}')
-        return None
 
 
-def _v26v_draw_modee_morphology_footer(ax_footer, visible_rows):
-    ax_footer.axis('off')
-    text = _v26v_modee_morphology_count_summary_from_rows(visible_rows)
-    ax_footer.text(
-        0.005, 0.62, text,
-        transform=ax_footer.transAxes,
-        ha='left', va='center', fontsize=9.2, fontweight='bold',
-        bbox=dict(facecolor='#fffdf2', alpha=0.98, edgecolor='#777777', pad=4.2)
-    )
-    ax_footer.text(
-        0.005, 0.20,
-        'Marker labels above remain original motor-unit / cluster labels. Morphology labels are counted here from algorithmic waveform evidence only.',
-        transform=ax_footer.transAxes,
-        ha='left', va='center', fontsize=8.0, color='#333333'
-    )
 
 
-def plot_v18_mode_e_clinical_bin(
-    filt_roi, peaks_roi, assignments_roi, bin_start_s, fs, roi_start, out_path,
-    units_data, overflow=False, roi_end=None, event_registry_ids=None,
-    rejected_cluster_map=None, f_groups=None, unit_to_f=None,
-    master_event_table=None, display_marker_table=None
-):
-    """V2.6V Mode E: original cluster labels on events + morphology count footer."""
-    start_samp, end_samp, bin_start_s, bin_end_s = _bin_sample_bounds(
-        bin_start_s, fs, roi_start, len(filt_roi))
-    if end_samp <= start_samp:
-        return False
-    if roi_end is None:
-        roi_end = roi_start + len(filt_roi) / fs
-    if master_event_table is None:
-        label_to_f = {u.get('registry_id'): unit_to_f.get(
-            int(u.get('unit_id'))) for u in units_data if unit_to_f}
-        master_event_table = build_master_event_table_v194(
-            peaks_roi, event_registry_ids, fs, roi_start, units_data, label_to_f)
-
-    t_axis = np.arange(start_samp, end_samp) / fs + roi_start
-    sig_bin = filt_roi[start_samp:end_samp]
-
-    visible_rows_raw = _v194_events_in_bin(
-        master_event_table, bin_start_s, bin_end_s, include_suppressed=False, filter_salient=False)
-
-    if CFG.get('v22h_modee_enable', True):
-        visible_rows = _v22h_filter_modee_rows(
-            visible_rows_raw, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=CFG)
-    else:
-        visible_rows = _v194_events_in_bin(
-            master_event_table, bin_start_s, bin_end_s, include_suppressed=False, filter_salient=(not CFG.get('v21_enable', False)))
-        if CFG.get('v21_enable', False):
-            visible_rows = _v21_filter_clinical_rows(
-                visible_rows, units_data=units_data, filt_roi=filt_roi, cfg=CFG)
-
-    # Ensure marker text stays original cluster/family label even when morphology metadata exists.
-    if bool(CFG.get('v26v_modee_preserve_original_cluster_labels', True)):
-        restored = []
-        for rr in visible_rows:
-            r = dict(rr)
-            original_label = _v26v_original_modee_label(r)
-            if original_label:
-                r['v21_display_label'] = original_label
-                r['display_label'] = original_label
-                r['presentation_label'] = original_label
-                r['V22L_ModeE_Display_Row'] = original_label
-                r['V22H_ModeE_Label'] = original_label
-            restored.append(r)
-        visible_rows = restored
-
-    fig = plt.figure(figsize=(16, 10.25))
-    gs = gridspec.GridSpec(4, 1, height_ratios=[0.34, 2.62, 1.70, 0.46], hspace=0.60)
-    cmap = plt.get_cmap('tab10')
-    ylim = float(CFG['mode_e_standard_ylim_uv'])
-    title_suffix = 'Overflow Companion Auto-Scaled View' if overflow else f'Fixed ±{ylim:.0f} µV View'
-    fig.suptitle(f'Mode E V2.6V Clinical Presentation | Original Cluster Labels + Morphology Count Footer | Bin [{bin_start_s:.3f}, {bin_end_s:.3f})s | {title_suffix}',
-                 fontweight='bold', fontsize=14.0, y=0.982)
-
-    ax_header = fig.add_subplot(gs[0])
-    ax_header.axis('off')
-    if CFG.get('v22h_modee_enable', True):
-        census_text = _v22h_census_text_from_rows(visible_rows)
-        f_text = ''
-    elif CFG.get('v21_enable', False):
-        census_text = _v21_census_text_from_rows(visible_rows)
-        f_text = ''
-    else:
-        census_text = _v194_census_text_for_bin(
-            master_event_table, bin_start_s, bin_end_s, filter_salient=True)
-        f_text = _v194_f_text_for_bin(
-            master_event_table, bin_start_s, bin_end_s, filter_salient=True)
-    ax_header.text(0.00, 0.66, census_text, transform=ax_header.transAxes,
-                   va='center', ha='left', fontsize=10, bbox=dict(facecolor='white', alpha=0.96, edgecolor='#333333', pad=3.0))
-    if f_text:
-        ax_header.text(0.00, 0.20, f_text, transform=ax_header.transAxes,
-                       va='center', ha='left', fontsize=9.0, color='#1b4965', fontweight='bold',
-                       bbox=dict(facecolor='#eef6ff', alpha=0.95, edgecolor='#93b7d8', pad=2.4))
-
-    ax = fig.add_subplot(gs[1])
-    ax.plot(t_axis, sig_bin, color='black', lw=1.05, label='Filtered EMG')
-    ax.axhline(0, color='gray', lw=0.7, ls='--', alpha=0.65)
-    ax.axvline(bin_start_s, color='#C62828', lw=1.7,
-               alpha=0.75, label='Inclusive Start')
-    ax.axvline(bin_end_s, color='#C62828', lw=1.2,
-               alpha=0.45, ls='--', label='Exclusive End')
-    if CFG.get('mode_e_show_10ms_grid', True):
-        for gt in np.arange(bin_start_s, bin_end_s + 1e-9, 0.01):
-            ax.axvline(gt, color='gray', lw=0.35, ls='--', alpha=0.15)
-
-    _draw_event_table_markers_v194(
-        ax, visible_rows, filt_roi, units_data, cmap, fs, roi_start,
-        display_marker_table=display_marker_table, source_plot='ModeE', bin_start=bin_start_s)
-    if overflow:
-        max_abs = max(float(np.max(np.abs(sig_bin)))
-                      if len(sig_bin) else 1.0, 1.0)
-        ax.set_ylim(-1.10 * max_abs, 1.10 * max_abs)
-    else:
-        ax.set_ylim(-ylim, ylim)
-    ax.set_xlim(bin_start_s, bin_end_s)
-    ax.set_ylabel('Amplitude (µV)')
-    ax.grid(axis='y', alpha=0.20)
-
-    ax_timeline = fig.add_subplot(gs[2])
-    if master_event_table is not None:
-        _plot_full_roi_modee_timeline_from_events(
-            ax_timeline, master_event_table, units_data, filt_roi, fs, roi_start, roi_end, bin_start_s, CFG)
-    else:
-        if CFG.get('v22h_modee_enable', True):
-            timeline_units = _v22h_modee_timeline_units(units_data, cfg=CFG)
-        else:
-            timeline_units = [u for u in units_data if u.get(
-                'display_default', True)]
-        _plot_full_roi_timeline(ax_timeline, timeline_units,
-                                roi_start, roi_end, bin_start_s, cmap)
-
-    ax_footer = fig.add_subplot(gs[3])
-    if bool(CFG.get('v26v_modee_show_morphology_count_footer', True)):
-        _v26v_draw_modee_morphology_footer(ax_footer, visible_rows)
-        _v26v_write_modee_morphology_footer_counts_csv(out_path, visible_rows, bin_start_s, bin_end_s)
-    else:
-        ax_footer.axis('off')
-
-    fig.subplots_adjust(left=0.060, right=0.865, top=0.905,
-                        bottom=0.050, hspace=0.60)
-    plt.savefig(out_path, dpi=int(CFG.get('v22l_plot_dpi', 200)),
-                bbox_inches='tight', facecolor='white')
-
-    if CFG.get('v22h_modee_enable', True):
-        _v22h_export_modee_visibility_audit(
-            os.path.dirname(out_path) or '.', visible_rows_raw, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=CFG)
-
-    plt.close(fig)
-    return (float(np.max(np.abs(sig_bin))) if len(sig_bin) else 0.0) > ylim
 
 
 
@@ -14649,11 +8051,6 @@ def _v26v_train_family_label(row, cfg=CFG):
     return ''
 
 
-def _v26v_is_countable_row_for_train(row):
-    try:
-        return bool(row.get('doctor_clean_count_eligible', False)) or bool(row.get('doctor_review_count_candidate', False))
-    except Exception:
-        return False
 
 
 def _v26v_add_train_level_columns(event_df, cfg=CFG):
@@ -14907,85 +8304,6 @@ _v26v_modee_morphology_count_summary_from_rows = _v26v_modee_morphology_count_su
 
 
 # Compact Mode-E full-ROI raster. Presentation-only; exact cluster identities remain in CSVs.
-def _plot_full_roi_modee_timeline_from_events(ax, master_event_table, units_data, filt_roi, fs, roi_start, roi_end, bin_start_s, cfg):
-    if master_event_table is None:
-        ax.set_xlim(roi_start, roi_end); ax.set_yticks([]); return
-    rows = []
-    for r in master_event_table:
-        try:
-            t = float(r.get('time_s', r.get('Time_s', r.get('Event_Time_s', 'nan'))))
-        except Exception:
-            continue
-        if not np.isfinite(t) or t < roi_start or t >= roi_end:
-            continue
-        if as_bool(r.get('is_plot_suppressed', False)):
-            continue
-        rows.append(r)
-    try:
-        if cfg.get('v22h_modee_enable', True):
-            rows = _v22h_filter_modee_rows(rows, units_data=units_data, filt_roi=filt_roi, fs=fs, cfg=cfg)
-        elif cfg.get('v21_enable', False):
-            rows = _v21_filter_clinical_rows(rows, units_data=units_data, filt_roi=filt_roi, cfg=cfg)
-    except Exception:
-        pass
-    events = []
-    for r in rows:
-        try:
-            t = float(r.get('time_s', r.get('Time_s', r.get('Event_Time_s', 'nan'))))
-        except Exception:
-            continue
-        if not np.isfinite(t):
-            continue
-        label = (_safe_str(r.get('raw_family')) or _safe_str(r.get('v254_raw_family')) or _safe_str(r.get('cluster_label')) or _safe_str(r.get('display_label')) or _safe_str(r.get('presentation_label')) or _safe_str(r.get('clinical_family')) or _plot_label_for_row(r, clinical_mode=True))
-        label = _v22h_clean_label(label)
-        if label and label.lower() != 'nan':
-            events.append((t, label, r))
-    if not events:
-        ax.set_xlim(roi_start, roi_end); ax.set_yticks([]); return
-    from collections import Counter, defaultdict
-    counts = Counter(label for _, label, _ in events)
-    max_rows = int(cfg.get('v26v_modee_raster_max_rows', 28))
-    min_events_for_own_row = int(cfg.get('v26v_modee_raster_min_events_per_row', 3))
-    max_rows = max(8, max_rows)
-    ranked_labels = sorted(counts.keys(), key=lambda x: (-counts[x], _natural_registry_sort_key(str(x))))
-    keep = [lab for lab in ranked_labels if counts[lab] >= min_events_for_own_row]
-    if len(keep) > max_rows:
-        keep = keep[:max_rows - 1]
-    keep_set = set(keep)
-    timeline = defaultdict(list); other_n = 0
-    for t, lab, r in events:
-        if lab in keep_set:
-            timeline[lab].append(t)
-        else:
-            timeline['Other clusters'].append(t); other_n += 1
-    labels = list(keep)
-    if other_n:
-        labels.append('Other clusters')
-    cmap20 = plt.get_cmap('tab20')
-    for idx, lab in enumerate(labels):
-        times = np.asarray(sorted(timeline.get(lab, [])), dtype=float)
-        if times.size == 0:
-            continue
-        if lab == 'Other clusters':
-            ax.vlines(times, ymin=idx - 0.28, ymax=idx + 0.28, color='#777777', lw=0.75, alpha=0.35)
-        else:
-            lw = 1.25 if times.size <= 40 else 0.95
-            alpha = 0.88 if times.size <= 40 else 0.68
-            ax.vlines(times, ymin=idx - 0.34, ymax=idx + 0.34, color=_v21_color_for_display_label(lab, cmap20), lw=lw, alpha=alpha)
-    ax.axvspan(bin_start_s, bin_start_s + 1.0, color='#999999', alpha=0.20)
-    ax.axvline(bin_start_s, color='#C62828', lw=1.05, alpha=0.82)
-    ax.axvline(bin_start_s + 1.0, color='#C62828', lw=0.85, alpha=0.50, ls='--')
-    ax.set_xlim(roi_start, roi_end)
-    ax.set_ylim(-0.6, max(len(labels) - 0.4, 0.6))
-    ax.set_yticks(range(len(labels)))
-    ylabels = [f'Other ({other_n})' if lab == 'Other clusters' else f'{lab} ({counts[lab]})' for lab in labels]
-    ax.set_yticklabels(ylabels, fontsize=7.2 if len(labels) <= 18 else 6.2)
-    shown_clusters = len(keep); total_clusters = len(counts); total_events = len(events)
-    subtitle = f'top {shown_clusters}/{total_clusters} clusters; {total_events} visible events'
-    if other_n:
-        subtitle += f'; {other_n} grouped as Other'
-    ax.set_title('Mode E compact cluster raster — original cluster rows, morphology kept in footer\n' + subtitle, fontweight='bold', fontsize=9.8, pad=8)
-    ax.grid(axis='x', alpha=0.15)
 
 
 
@@ -15054,98 +8372,6 @@ def _v26v_family_series(df):
     return pd.Series([''] * len(df), index=df.index)
 
 
-def _v26v_add_epoch_level_columns(df, cfg=CFG):
-    """Add general epoch-level firing and window morphology features.
-
-    No visual-reference times are used. All features are computed from event time,
-    countability, train flags, and morphology labels.
-    """
-    if df is None or len(df) == 0:
-        return df
-    out = df.copy()
-    t = _v26v_num_series(out, 'time_s', np.nan)
-    countable = _v26v_countable_mask(out)
-    train_ff = _v26v_bool_series(out, 'train_fast_firing_candidate') | _v26v_str_series(out, 'train_pattern_label').str.contains('FastFiringTrainCandidate', case=False, regex=False)
-    family = _v26v_family_series(out)
-
-    epoch_w = float(cfg.get('v26v_epoch_density_window_s', 5.0))
-    sustain_w = float(cfg.get('v26v_sustained_epoch_window_s', 10.0))
-    epoch_min = int(cfg.get('v26v_epoch_density_min_countable_events', 25))
-    sustain_min = int(cfg.get('v26v_sustained_epoch_min_countable_events', 60))
-    sustain_train_min = int(cfg.get('v26v_sustained_epoch_min_train_ff_events', 8))
-    min_fam = int(cfg.get('v26v_epoch_min_unique_families', 3))
-
-    times_countable = t[countable & t.notna()].to_numpy(dtype=float)
-    idx_countable = out.index[countable & t.notna()].to_numpy()
-    train_times = t[countable & train_ff & t.notna()].to_numpy(dtype=float)
-
-    # Initialise columns.
-    out['epoch_countable_events_5s'] = 0
-    out['epoch_unique_families_5s'] = 0
-    out['epoch_train_ff_events_5s'] = 0
-    out['sustained_countable_events_10s'] = 0
-    out['sustained_train_ff_events_10s'] = 0
-    out['epoch_firing_density_candidate'] = False
-    out['sustained_firing_epoch_candidate'] = False
-    out['epoch_pattern_label'] = ''
-    out['epoch_audit_reason'] = ''
-
-    if len(times_countable) == 0:
-        return out
-
-    # Compute per-event local windows. O(n^2) is acceptable for current audit-scale runs (~thousands of events).
-    all_times = t.to_numpy(dtype=float)
-    for i, row_idx in enumerate(out.index):
-        ti = all_times[i]
-        if not np.isfinite(ti):
-            continue
-        epoch_mask = (np.abs(t - ti) <= epoch_w / 2.0) & countable
-        sustain_mask = (np.abs(t - ti) <= sustain_w / 2.0) & countable
-        n_epoch = int(epoch_mask.sum())
-        n_sustain = int(sustain_mask.sum())
-        n_train_epoch = int((epoch_mask & train_ff).sum())
-        n_train_sustain = int((sustain_mask & train_ff).sum())
-        fam_count = int(family[epoch_mask].replace('', np.nan).dropna().nunique())
-        out.at[row_idx, 'epoch_countable_events_5s'] = n_epoch
-        out.at[row_idx, 'epoch_unique_families_5s'] = fam_count
-        out.at[row_idx, 'epoch_train_ff_events_5s'] = n_train_epoch
-        out.at[row_idx, 'sustained_countable_events_10s'] = n_sustain
-        out.at[row_idx, 'sustained_train_ff_events_10s'] = n_train_sustain
-
-        dense = bool(n_epoch >= epoch_min and fam_count >= min_fam)
-        sustained = bool((n_sustain >= sustain_min and fam_count >= min_fam) or n_train_sustain >= sustain_train_min)
-        out.at[row_idx, 'epoch_firing_density_candidate'] = dense
-        out.at[row_idx, 'sustained_firing_epoch_candidate'] = sustained
-        if sustained:
-            out.at[row_idx, 'epoch_pattern_label'] = 'SustainedFiringEpochCandidate'
-            out.at[row_idx, 'epoch_audit_reason'] = f'Generic sustained epoch rule: {n_sustain} countable events and {n_train_sustain} train-FF events within ±{sustain_w/2:.1f}s; no visual times used.'
-        elif dense:
-            out.at[row_idx, 'epoch_pattern_label'] = 'DenseFiringWindowCandidate'
-            out.at[row_idx, 'epoch_audit_reason'] = f'Generic dense-window rule: {n_epoch} countable events across {fam_count} families within ±{epoch_w/2:.1f}s; no visual times used.'
-
-    # Window-level morphology stability / rescue audit. These are review aids only;
-    # they do not overwrite strict labels.
-    strict = _v26v_str_series(out, 'strict_count_label')
-    cand = _v26v_str_series(out, 'candidate_promoted_label')
-    phases = _v26v_num_series(out, 'doctor_envelope_phases', 0)
-    turns = _v26v_num_series(out, 'doctor_envelope_turns', 0)
-    serr = _v26v_num_series(out, 'serration_consensus_score', 0)
-
-    out['plain_ldu_stability_candidate'] = False
-    out['poly_rescue_candidate'] = False
-    out['morphology_stability_audit_label'] = ''
-    if bool(cfg.get('v26v_plain_ldu_stability_audit_enabled', True)):
-        plain_ldu = countable & (strict.isin(['LDU_Serrated', 'LDU_Poly'])) & (phases <= 4) & (turns <= 4) & (serr < 0.72)
-        out.loc[plain_ldu, 'plain_ldu_stability_candidate'] = True
-        out.loc[plain_ldu, 'morphology_stability_audit_label'] = 'PlainLDUStabilityCandidate'
-    if bool(cfg.get('v26v_poly_rescue_audit_enabled', True)):
-        poly_rescue = countable & (strict == 'LDU') & ((phases >= 5) | (turns >= 5))
-        out.loc[poly_rescue, 'poly_rescue_candidate'] = True
-        # Preserve previous plain-LDU audit label if present; otherwise write poly rescue.
-        empty = out['morphology_stability_audit_label'].astype(str).eq('')
-        out.loc[poly_rescue & empty, 'morphology_stability_audit_label'] = 'PolyRescueCandidate'
-
-    return out
 
 
 # Preserve previous V2.6V candidate-column wrapper, then add epoch/window columns.
@@ -15841,11 +9067,6 @@ def _v26w_reference_count_columns():
     }
 
 
-def _v26w_num_col(df, names, default=0.0):
-    for name in names:
-        if name in df.columns:
-            return pd.to_numeric(df[name], errors='coerce').fillna(default)
-    return pd.Series(default, index=df.index)
 
 
 def _v26w_find_first_col(df, candidates):
@@ -16763,69 +9984,8 @@ def _v26x_window_fast_firing_count(sub, cfg=CFG):
     return 0, 'NotFastFiring', score, 'fast_firing_rejected_insufficient_epoch_evidence'
 
 
-def _v26x_label_count_dict_from_events(sub, unit_level=True, cfg=CFG):
-    labels = ['LDU', 'LDU_Poly', 'LDU_Serrated', 'FastFiring', 'Excluded_UnstableBaseline']
-    out = {lab: 0 for lab in labels}
-    if sub is None or len(sub) == 0:
-        return out
-    countable = sub['v26x_count_tier'].astype(str).isin(['clean', 'review_candidate'])
-    morphable = ~sub['v26x_excluded_from_morphology_interpretation'].astype(bool)
-    for lab in MORPH_LABELS:
-        mask = countable & morphable & sub['v26x_morphology_label'].astype(str).eq(lab)
-        if unit_level and 'v26x_human_style_unit_id' in sub.columns:
-            out[lab] = int(sub.loc[mask, 'v26x_human_style_unit_id'].astype(str).nunique())
-        else:
-            out[lab] = int(mask.sum())
-    # Exclusion is now a separate metadata count, and is counted only when the
-    # waveform is not morphology-interpretable, not merely because it is review.
-    excl = countable & sub['v26x_excluded_from_morphology_interpretation'].astype(bool) & sub['v26x_baseline_review_flag'].astype(bool)
-    out['Excluded_UnstableBaseline'] = int(excl.sum())
-    ff_count, _, _, _ = _v26x_window_fast_firing_count(sub, cfg)
-    out['FastFiring'] = int(ff_count)
-    return out
 
 
-def _v26x_make_window_resolver(event_df, guided_bins, roi_start, roi_end, cfg=CFG, human_ref_df=None):
-    df = _v26x_add_event_columns(event_df, cfg)
-    if df is None:
-        df = pd.DataFrame()
-    bins = [float(x) for x in (guided_bins or [])]
-    if not bins:
-        bins = [float(x) for x in range(int(math.floor(roi_start)), int(math.ceil(roi_end)))]
-    rows = []
-    for b in bins:
-        b_end = b + float(cfg.get('v26x_window_default_s', 1.0))
-        if 'time_s' in df.columns:
-            sub = df[(pd.to_numeric(df['time_s'], errors='coerce') >= b) & (pd.to_numeric(df['time_s'], errors='coerce') < b_end)].copy()
-        else:
-            sub = pd.DataFrame()
-        counts = _v26x_label_count_dict_from_events(sub, unit_level=True, cfg=cfg)
-        ff_count, ff_label, ff_score, ff_reason = _v26x_window_fast_firing_count(sub, cfg)
-        counts['FastFiring'] = ff_count
-        dominant = 'No_Countable_Morphology'
-        if any(counts.get(x, 0) > 0 for x in MORPH_LABELS):
-            dominant = max(MORPH_LABELS, key=lambda x: counts.get(x, 0))
-        rows.append({
-            'window_start_s': float(b),
-            'window_end_s': float(b_end),
-            'n_events_total': int(len(sub)),
-            'n_countable_clean': int((sub['v26x_count_tier'].astype(str).eq('clean')).sum()) if len(sub) else 0,
-            'n_review_candidates': int((sub['v26x_count_tier'].astype(str).eq('review_candidate')).sum()) if len(sub) else 0,
-            'n_baseline_review_flags': int(sub['v26x_baseline_review_flag'].astype(bool).sum()) if len(sub) else 0,
-            'algorithm_LDU_unit_count': counts['LDU'],
-            'algorithm_LDU_Poly_unit_count': counts['LDU_Poly'],
-            'algorithm_LDU_Serrated_unit_count': counts['LDU_Serrated'],
-            'algorithm_FastFiring_unit_count': counts['FastFiring'],
-            'algorithm_Excluded_UnstableBaseline_unit_count': counts['Excluded_UnstableBaseline'],
-            'firing_epoch_label': ff_label,
-            'firing_epoch_score': ff_score,
-            'firing_epoch_reason': ff_reason,
-            'dominant_morphology_label': dominant,
-            'final_human_style_window_label': dominant if ff_label != 'FastFiring' else f'{dominant}+FastFiringEpoch',
-            'final_human_style_unit_count': int(sum(counts[x] for x in MORPH_LABELS)),
-            'resolver_policy': 'review_preserving: morphology separate from count tier/baseline review/fast-firing epoch',
-        })
-    return pd.DataFrame(rows), df
 
 
 def _v26x_reference_counts_for_window(human_ref_df, ws, we):
@@ -16991,18 +10151,6 @@ def _v26x_delete_stale_compat_outputs(output_dir):
                 print(f'  [V2.6X WARNING] Could not remove stale compatibility folder {folder}: {e}')
     return deleted
 
-def _v26x_drop_legacy_columns(df):
-    """Drop stale v26v_/v26w_ implementation columns from canonical V2.6X CSVs.
-
-    Internal upstream columns are allowed for computation inside the script, but
-    canonical exported V2.6X files should not force reviewers to interpret old
-    version-specific field names.
-    """
-    if df is None or not hasattr(df, 'columns'):
-        return df
-    drop_prefixes = ('v26v_', 'v26w_')
-    drop_cols = [c for c in df.columns if str(c).startswith(drop_prefixes)]
-    return df.drop(columns=drop_cols, errors='ignore')
 
 
 def _v26x_strip_legacy_manifest_keys(manifest):
@@ -17022,133 +10170,6 @@ def _v26x_strip_legacy_manifest_keys(manifest):
 _v26x_write_base_doctor_outputs = write_v26e_doctor_morphology_outputs
 
 
-def write_v26e_doctor_morphology_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference='auto'):
-    base = _v26x_write_base_doctor_outputs(output_dir, cache, cfg, guided_bins, roi_start, roi_end, doctor_reference=doctor_reference)
-    os.makedirs(output_dir, exist_ok=True)
-
-    event_df = base.get('event_df', pd.DataFrame()) if isinstance(base, dict) else pd.DataFrame()
-    bin_df = base.get('bin_df', pd.DataFrame()) if isinstance(base, dict) else pd.DataFrame()
-    human_ref_df = _v26x_load_human_reference_file(cfg)
-    window_df, event_df_x = _v26x_make_window_resolver(event_df, guided_bins, roi_start, roi_end, cfg, human_ref_df=human_ref_df)
-    agreement_df, confusion_df, summary = _v26x_make_human_agreement(window_df, human_ref_df, cfg)
-
-    event_path = os.path.join(output_dir, 'V2_6X_Doctor_Event_Morphology_Audit.csv')
-    bin_path = os.path.join(output_dir, 'V2_6X_Doctor_Bin_Morphology_Counts.csv')
-    window_path = os.path.join(output_dir, 'V2_6X_Doctor_Window_Morphology_Resolver.csv')
-    agreement_path = os.path.join(output_dir, 'V2_6X_Human_Agreement_Window_Audit.csv')
-    confusion_path = os.path.join(output_dir, 'V2_6X_Human_Agreement_Confusion_Matrix.csv')
-    summary_path = os.path.join(output_dir, 'V2_6X_Human_Agreement_Summary.json')
-    manifest_path = os.path.join(output_dir, 'V2_6X_Run_Manifest.json')
-    v26x_run_id = f'v26x_{int(time.time())}'
-
-    if bin_df is not None and not bin_df.empty:
-        bin_df = bin_df.copy()
-        bin_df['v26x_window_resolver_enabled'] = True
-        bin_df['v26x_human_reference_supplied'] = bool(human_ref_df is not None and not human_ref_df.empty)
-        bin_df['v26x_human_reference_usage'] = cfg.get('v26x_human_reference_usage')
-        bin_df['v26x_review_preserving_morphology'] = True
-
-    event_df_export = _v26x_drop_legacy_columns(event_df_x)
-    bin_df_export = _v26x_drop_legacy_columns(bin_df)
-
-    # Harmonise exported CSV metadata with the canonical V2.6X manifest.
-    for _df in (event_df_export, bin_df_export):
-        if _df is not None and hasattr(_df, 'columns') and not _df.empty:
-            if 'pipeline_version' in _df.columns:
-                _df['pipeline_version'] = 'V2.6X'
-            if 'run_id' in _df.columns:
-                _df['run_id'] = v26x_run_id
-
-    event_df_export.to_csv(event_path, index=False)
-    bin_df_export.to_csv(bin_path, index=False)
-    window_df.to_csv(window_path, index=False)
-    agreement_df.to_csv(agreement_path, index=False)
-    confusion_df.to_csv(confusion_path, index=False)
-    with open(summary_path, 'w', encoding='utf-8') as f:
-        json.dump(summary, f, indent=2)
-
-    deleted_stale_outputs = _v26x_delete_stale_compat_outputs(output_dir)
-
-    source_wav = cache.get('source_wav', '') if isinstance(cache, dict) else ''
-    muscle, recording_type, sensitivity_uv = _v26e_source_metadata_from_wav(source_wav)
-    base_manifest = base.get('manifest', {}) if isinstance(base, dict) else {}
-    manifest = _v26x_strip_legacy_manifest_keys(dict(base_manifest) if isinstance(base_manifest, dict) else {})
-    manifest.update({
-        'pipeline_version': 'V2.6X',
-        'version_label': cfg.get('version_label', 'V2.6X Review-Preserving Morphology Resolver + Clean Version Hygiene'),
-        'run_id': v26x_run_id,
-        'source_wav': source_wav,
-        'muscle': muscle,
-        'recording_type': recording_type,
-        'sensitivity_uv': None if not np.isfinite(sensitivity_uv) else float(sensitivity_uv),
-        'roi_start_s': float(roi_start),
-        'roi_end_s': float(roi_end),
-        'guided_bins': [float(x) for x in (guided_bins or [])],
-        'amp_threshold_uv': 400.0,
-        'doctor_amp_calibration_factor': float(cfg.get('v26f_doctor_amp_calibration_factor', 1.25)),
-        'doctor_pre_ms': float(cfg.get('v26f_doctor_pre_ms', cfg.get('v26e_event_pre_ms', 14.0))),
-        'doctor_post_ms': float(cfg.get('v26f_doctor_post_ms', cfg.get('v26e_event_post_ms', 22.0))),
-        'doctor_baseline_min_score': float(cfg.get('v26e_baseline_recovery_min_score', 0.65)),
-        'script_sha256': _v26v_file_sha256(),
-        'canonical_outputs_are_v26x': True,
-        'v26x_human_agreement_policy': {
-            'human_reference_supplied': bool(human_ref_df is not None and not human_ref_df.empty),
-            'human_reference_file': _v26x_reference_path(cfg),
-            'human_reference_usage': cfg.get('v26x_human_reference_usage'),
-            'suggestion_truth_usage': 'external_evaluation_only_not_training_not_clamping',
-            'embedded_human_reference_used': False,
-            'hardcoded_visual_anchor_clamping': False,
-            'used_for_detection': False,
-            'used_for_threshold_tuning': False,
-            'used_for_label_forcing': False,
-            'used_for_count_clamping': False,
-        },
-        'v26x_window_resolver': {
-            'enabled': True,
-            'review_preserving_morphology': True,
-            'unit_merge_gap_ms': float(cfg.get('v26x_unit_merge_gap_ms', 8.0)),
-            'unit_merge_same_family_only': bool(cfg.get('v26x_unit_merge_same_family_only', True)),
-            'fast_firing_policy': 'epoch_modifier_only_not_event_morphology',
-            'baseline_policy': 'review_status_separate_from_morphology_label',
-            'purpose': 'human-style window/unit audit layer above event morphology; does not change detection',
-        },
-        'canonical_outputs': {
-            'event_morphology_audit': event_path,
-            'bin_morphology_counts': bin_path,
-            'window_morphology_resolver': window_path,
-            'human_agreement_window_audit': agreement_path,
-            'human_agreement_confusion_matrix': confusion_path,
-            'human_agreement_summary': summary_path,
-            'run_manifest': manifest_path,
-        },
-        'outputs': {
-            'event_morphology_audit_v26x': event_path,
-            'bin_morphology_counts_v26x': bin_path,
-            'window_morphology_resolver_v26x': window_path,
-            'human_agreement_window_audit_v26x': agreement_path,
-            'human_agreement_confusion_matrix_v26x': confusion_path,
-            'human_agreement_summary_v26x': summary_path,
-            'run_manifest_v26x': manifest_path,
-        },
-        'v26x_summary_metrics': summary,
-    })
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(manifest, f, indent=2)
-
-    try:
-        cache['validation_v26x_doctor_event_morphology'] = event_df_x.to_dict('records') if event_df_x is not None else []
-        cache['validation_v26x_window_morphology_resolver'] = window_df.to_dict('records') if window_df is not None else []
-        cache['validation_v26x_human_agreement'] = agreement_df.to_dict('records') if agreement_df is not None else []
-    except Exception:
-        pass
-
-    print(f'[V2.6X] Review-preserving morphology resolver outputs written to: {output_dir}')
-    print(f'[V2.6X] human_reference_supplied={bool(human_ref_df is not None and not human_ref_df.empty)} | Suggestion/human truth is external evaluation-only | no hardcoding/clamping')
-    if deleted_stale_outputs:
-        print(f'[V2.6X] deleted {len(deleted_stale_outputs)} stale V2_6V/V2_6W by-products; canonical outputs are V2_6X only')
-    paths = dict(base.get('paths', {}) if isinstance(base, dict) else {})
-    paths.update({'event_v26x': event_path, 'bin_v26x': bin_path, 'window_v26x': window_path, 'agreement_v26x': agreement_path, 'confusion_v26x': confusion_path, 'summary_v26x': summary_path, 'manifest_v26x': manifest_path})
-    return {'event_df': event_df_export, 'bin_df': bin_df_export, 'window_df': window_df, 'match_df': base.get('match_df', pd.DataFrame()) if isinstance(base, dict) else pd.DataFrame(), 'agreement_df': agreement_df, 'confusion_df': confusion_df, 'manifest': manifest, 'paths': paths}
 
 
 
@@ -19621,12 +12642,6 @@ except Exception:
     CLINICAL_FAMILY_OVERRIDES = {}
 
 
-def _family_for_registry_label(label):
-    # V2.8H override: no hardcoded HS/MS/F family remapping.
-    try:
-        return _safe_str(label)
-    except Exception:
-        return "" if label is None else str(label).strip()
 
 
 def _v28h_str(x):
@@ -20075,8 +13090,6 @@ def _v28i_float(x, default=float("nan")):
         return default
 
 
-def _v28i_bool(x):
-    return str(x).strip().lower() in {"true", "1", "1.0", "yes", "y"}
 
 
 def _v28i_find_col(df, candidates):
@@ -20937,7 +13950,7 @@ def _v210_decision_explanation(
         return (
             "STRICT_ABNORMAL_CONFIRMED",
             "The current doctor morphology layer marked the event count-eligible; the morphology is a supported LDU class; the recurrent family has enough independently clean strict-member support; no hard event-level exclusion fired; and advisory review flags were retained in the ledger without acting as an automatic veto.",
-            "The event is shown in Modes B, E and F.",
+            "The event is shown in Modes B and C.",
         )
     if review_required:
         if phenotype == "Myopathic_Like_Research_Flag":
@@ -20951,30 +13964,30 @@ def _v210_decision_explanation(
         return (
             state,
             review_detail or "Current evidence is not sufficient for strict abnormal confirmation.",
-            "The event is shown in Mode F and excluded from Modes B and E.",
+            "The event is shown in Mode C and excluded from Mode B.",
         )
     if analysability_state == "UNANALYSABLE":
         return (
             "DETECTED_NOT_ANALYSABLE",
             "The event remains in the analytical ledger, but current signal quality, ownership or recurrence evidence is insufficient for phenotype interpretation.",
-            "The event remains visible only in Mode A.",
+            "The event remains only in the full event ledger.",
         )
     if phenotype == "Normal_Like_Candidate":
         return (
             "NORMAL_LIKE_CANDIDATE_NOT_DIAGNOSTIC",
             "The recurrent family is analysable and does not satisfy the current strict abnormal morphology criteria. This is a research-level normal-like candidate, not a diagnosis of normal muscle.",
-            "The event remains in Mode A and the family/recording summary; it is not placed in strict abnormal Modes B or E.",
+            "The event remains in the full event ledger and the family/recording summary; it is not placed in strict abnormal Mode B.",
         )
     if phenotype == "No_Current_Strict_Abnormal_Criteria":
         return (
             "ANALYSABLE_NO_STRICT_ABNORMAL_CRITERIA",
             "The event is analysable, but the available evidence does not satisfy the current strict abnormal morphology criteria.",
-            "The event remains in Mode A and the family summary.",
+            "The event remains in the full event ledger and the family summary.",
         )
     return (
         "ANALYSABLE_NONSPECIFIC",
         f"The event is analysable, but phenotype evidence is {phenotype.replace('_', ' ').lower()} and does not qualify for strict abnormal confirmation.",
-        "The event remains in Mode A unless a review rule promotes it to Mode F.",
+        "The event remains in the full event ledger unless a review rule promotes it to Mode C.",
     )
 
 
@@ -21185,7 +14198,7 @@ def build_v210_canonical_event_ledger(doctor_result, roi_start, roi_end, cache=N
             )
         if family_morphology_phenotype_discordant:
             review_details.append(
-                "Morphology-phenotype discordance: at least 75% of the recurrent family has current LDU-type confirmation, but the family myopathic score exceeds its neurogenic score. The family remains quarantined in Mode F."
+                "Morphology-phenotype discordance: at least 75% of the recurrent family has current LDU-type confirmation, but the family myopathic score exceeds its neurogenic score. The family remains quarantined in Mode C."
             )
         review_detail = " ".join(dict.fromkeys(x for x in review_details if x))
 
@@ -21553,17 +14566,15 @@ def write_v210_canonical_outputs(output_dir, ledger, validation, run_manifest=No
     paths = {
         "ledger": os.path.join(output_dir, "Canonical_Event_Ledger.csv"),
         "mode_b": os.path.join(output_dir, "Mode_B_Strict_Confirmed.csv"),
-        "mode_e": os.path.join(output_dir, "Mode_E_Doctor_Facing.csv"),
-        "mode_f": os.path.join(output_dir, "Mode_F_Review_Safe.csv"),
+        "mode_f": os.path.join(output_dir, "Mode_C_Review_Safe.csv"),
         "family_summary": os.path.join(output_dir, "Family_Phenotype_Summary.csv"),
         "recording_summary": os.path.join(output_dir, "Recording_Interpretation_Summary.csv"),
-        "review_xlsx": os.path.join(output_dir, "Mode_F_Review_Audit.xlsx"),
+        "review_xlsx": os.path.join(output_dir, "Mode_C_Review_Audit.xlsx"),
         "validation": os.path.join(output_dir, "V2_10_Mode_Validation.json"),
         "manifest": os.path.join(output_dir, "V2_10_Canonical_Manifest.json"),
     }
     ledger.to_csv(paths["ledger"], index=False)
     ledger[ledger["mode_b_visible"].map(_v210_bool)].to_csv(paths["mode_b"], index=False)
-    ledger[ledger["mode_e_visible"].map(_v210_bool)].to_csv(paths["mode_e"], index=False)
     ledger[ledger["mode_f_visible"].map(_v210_bool)].to_csv(paths["mode_f"], index=False)
     family_summary.to_csv(paths["family_summary"], index=False)
     recording_summary.to_csv(paths["recording_summary"], index=False)
@@ -21579,11 +14590,9 @@ def write_v210_canonical_outputs(output_dir, ledger, validation, run_manifest=No
         review_required=("review_required", lambda s: int(pd.Series(s).map(_v210_bool).sum())),
     ).reset_index()
     rules = pd.DataFrame([
-        {"mode": "A", "plain_english_rule": "All detected candidates remain traceable, including normal-like, rejected and unresolved events."},
         {"mode": "B", "plain_english_rule": "Strict abnormal LDU morphology only: current doctor count eligibility, current evidence present, analysable event, supported recurrent family and no review rule."},
-        {"mode": "E", "plain_english_rule": "Exactly the same scientific membership as Mode B, rendered in doctor-facing format."},
-        {"mode": "F", "plain_english_rule": "Mode B plus explicit analysability, ownership or research-phenotype review candidates with plain-English reasons."},
-        {"mode": "Normal-aware summary", "plain_english_rule": "Analysable recurrent families that do not meet strict abnormal criteria are reported in the family and recording summaries; they are not forced into abnormal Modes B/E."},
+        {"mode": "C", "plain_english_rule": "Mode B plus explicit analysability, ownership or research-phenotype review candidates with plain-English reasons."},
+        {"mode": "Normal-aware summary", "plain_english_rule": "Analysable recurrent families that do not meet strict abnormal criteria are reported in the family and recording summaries; they are not forced into abnormal Mode B."},
     ])
     with pd.ExcelWriter(paths["review_xlsx"], engine="openpyxl") as writer:
         ledger.to_excel(writer, sheet_name="Event Decisions", index=False)
@@ -21789,7 +14798,7 @@ def plot_v210_governed_clinical_bin(
     titles = {
         "B": "Mode B — Strict Abnormal Morphology",
         "E": "Mode E — Doctor-Facing Strict Abnormal Presentation",
-        "F": "Mode F — Review-Safe Morphology and Analysability Layer",
+        "F": "Mode C — Review-Safe Morphology and Analysability Layer",
     }
     ylim = float(CFG.get("mode_e_standard_ylim_uv", 300.0))
     title_suffix = "Overflow Companion Auto-Scaled View" if overflow else f"Fixed ±{ylim:.0f} µV View"
@@ -22487,13 +15496,13 @@ def _v2101_attach_window_context(ledger, window):
         elif _v210_bool(row.get("myotonia_research_event_candidate")):
             decisions.append("REVIEW_MYOTONIA_RESEARCH_CANDIDATE")
             plain.append(_v210_text(row.get("review_reason_plain_english")))
-            display.append("The event is shown only in Mode F and remains excluded from strict Modes B and E.")
+            display.append("The event is shown only in Mode C and remains excluded from strict Mode B.")
             plot_labels.append("Myotonia-like train [Research review]")
             phenotype_states.append("Myotonia_Research_Candidate")
         elif _v210_bool(row.get("dense_small_short_recruitment_event_candidate")):
             decisions.append("REVIEW_DENSE_SMALL_SHORT_RECRUITMENT")
             plain.append(_v210_text(row.get("review_reason_plain_english")))
-            display.append("The event is shown only in Mode F and remains excluded from strict Modes B and E.")
+            display.append("The event is shown only in Mode C and remains excluded from strict Mode B.")
             plot_labels.append("Dense/short recruitment [Research review]")
             phenotype_states.append("Myopathic_Recruitment_Research_Candidate")
         else:
@@ -23078,7 +16087,7 @@ def write_v210_canonical_outputs(
     rules = pd.DataFrame([
         {
             "research_screen": "Myotonia candidate",
-            "decision_role": "Mode F review only",
+            "decision_role": "Mode C review only",
             "plain_english_rule": (
                 "Find a core one-second interval with high event density, low median amplitude, a high below-400uV fraction, "
                 "low current-candidate coverage, and short inter-event intervals. Expand only through adjacent soft-support intervals. "
@@ -23089,7 +16098,7 @@ def write_v210_canonical_outputs(
         },
         {
             "research_screen": "Dense small/short recruitment candidate",
-            "decision_role": "Mode F review only",
+            "decision_role": "Mode C review only",
             "plain_english_rule": (
                 "Find episodic high-density intervals with current eligible events and run-relative small/short evidence. "
                 "The recording must show sufficient density variability. Effort context is mandatory."
@@ -23099,7 +16108,7 @@ def write_v210_canonical_outputs(
         },
         {
             "research_screen": "Strict neurogenic morphology",
-            "decision_role": "Modes B, E, and F",
+            "decision_role": "Modes B and C",
             "plain_english_rule": (
                 "Preserve the V2.10 strict current-evidence, analysability, recurrent-family, and neurogenic-support gate."
             ),
@@ -23184,7 +16193,7 @@ def write_v210_canonical_outputs(
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
-        description='V2.10.1 physician-truth-aligned EMG research pipeline with current-evidence eligibility, generic myotonia/recruitment research screens, traceable A/B/E/F governance and evaluation-only truth handling.'
+        description='V2.10.4 EMG MUP flagging engine: Mode B (strict abnormal morphology) and Mode C (review layer).'
     )
     parser.add_argument('--wav', required=True,
                         help='Path to the input WAV file.')
@@ -23196,18 +16205,11 @@ if __name__ == '__main__':
                         help='Existing compatible run directory. Use this for read-only plotting/auditing from a previous extraction cache.')
 
     parser.add_argument('--stages', default='extract,govern,consolidate',
-                        help='Comma-separated stages: extract,govern,consolidate,validate,doctor,audit,plot. Default: extract,govern,consolidate.')
-    parser.add_argument('--stage', choices=['clinical', 'extract', 'govern', 'consolidate', 'validate', 'doctor', 'plot', 'deep-audit', 'full'], default=None,
-                        help='Compatibility shortcut. clinical=extract,govern,consolidate,validate,doctor,plot; doctor=current morphology governance plus canonical ledger; full=extract,govern,consolidate,validate,doctor,audit,plot.')
-    parser.add_argument('--use-consolidated', '--use_consolidated', dest='use_consolidated', action='store_true',
-                        help='Plot using V2.5.4 consolidated clinical families instead of raw governed labels.')
-    parser.add_argument('--use-validated', '--use_validated', dest='use_validated', action='store_true',
-                        help='Attach V2.6 validation confidence/phenotype metadata to Mode E marker tables. Requires validate stage already run.')
-
+                        help='Comma-separated stages: extract,govern,consolidate,validate,doctor,plot. Default: extract,govern,consolidate.')
+    parser.add_argument('--stage', choices=['clinical', 'extract', 'govern', 'consolidate', 'validate', 'doctor', 'plot', 'full'], default=None,
+                        help='Shortcut. clinical/full = extract,govern,consolidate,validate,doctor,plot.')
     parser.add_argument('--plots', default='all',
-                        help='Comma-separated plots: modea,modeb,modee,modef,gallery,all. Used only when plot stage is active.')
-    parser.add_argument('--audits', default='',
-                        help='Comma-separated deep audits: cross,rc4,temporal,all. Used only when audit stage is active.')
+                        help='Comma-separated plots: modeb,modec,all. Used only when plot stage is active.')
     parser.add_argument('--guided-bins', '--guided_bins', dest='guided_bins', default='',
                         help='Comma-separated bin starts, e.g. "30,31,32". Default: every 1-second bin in the ROI for plot/doctor stages.')
     parser.add_argument('--doctor-reference', '--doctor_reference', dest='doctor_reference', default='auto',
@@ -23229,21 +16231,8 @@ if __name__ == '__main__':
                         help='Padding in seconds added before ROI-only filtering, then trimmed off.')
     parser.add_argument('--enable-peeling', '--enable_peeling', dest='enable_peeling', action='store_true',
                         help='Enable expensive peeling/composite review during extraction. Disabled by default.')
-    parser.add_argument('--temporal-permutations', '--temporal_permutations', dest='temporal_permutations', type=int, default=200,
-                        help='Permutation count for temporal audit when audit stage includes temporal/all.')
-    parser.add_argument('--overflow', dest='overflow', action='store_true',
-                        help='Compatibility flag. V2.7D exports fixed + overflow plots together by default; use --no-overflow for fixed-only.')
     parser.add_argument('--no-overflow', '--no_overflow', dest='no_overflow', action='store_true',
                         help='Disable overflow companion plots.')
-    parser.add_argument('--keep-internal-legacy', dest='keep_internal_legacy', action='store_true',
-                        help='Keep internal compatibility-stage CSV/JSON files. Default V2.10 behaviour removes them after a validated canonical ledger is produced.')
-    parser.add_argument('--label-mode', '--label_mode', dest='label_mode', default='marker-table',
-                        choices=['full', 'compact', 'marker-table', 'none'],
-                        help='Plot label strategy. marker-table uses short M### labels on the waveform and writes a companion CSV.')
-    parser.add_argument('--max-labels-per-bin', '--max_labels_per_bin', dest='max_labels_per_bin', type=int, default=12,
-                        help='Maximum direct text labels per bin when --label-mode compact is used.')
-    parser.add_argument('--label-min-amp-uv', '--label_min_amp_uv', dest='label_min_amp_uv', type=float, default=500.0,
-                        help='Amplitude threshold for direct labels when --label-mode compact is used.')
     args = parser.parse_args()
     _v210_assert_signal_derived_family_policy()
 
@@ -23251,68 +16240,23 @@ if __name__ == '__main__':
     # Parse stage shortcuts
     # ---------------------------------------------------------------------
     stage_shortcut = args.stage
-    if stage_shortcut == 'clinical':
-        stages_text = 'extract,govern,consolidate,validate,doctor,plot'
-        plots_text = args.plots or 'modee'
-        audits_text = ''
-    elif stage_shortcut == 'extract':
-        stages_text = 'extract'
-        plots_text = args.plots
-        audits_text = args.audits
-    elif stage_shortcut == 'govern':
-        stages_text = 'govern'
-        plots_text = args.plots
-        audits_text = args.audits
-    elif stage_shortcut == 'consolidate':
-        stages_text = 'consolidate'
-        plots_text = args.plots
-        audits_text = args.audits
-    elif stage_shortcut == 'validate':
-        stages_text = 'validate'
-        plots_text = args.plots
-        audits_text = args.audits
-    elif stage_shortcut == 'doctor':
-        stages_text = 'doctor'
-        plots_text = args.plots
-        audits_text = args.audits
-    elif stage_shortcut == 'plot':
-        stages_text = 'plot'
-        plots_text = args.plots or 'modee'
-        audits_text = args.audits
-    elif stage_shortcut == 'deep-audit':
-        stages_text = 'audit'
-        plots_text = args.plots
-        audits_text = args.audits or 'all'
-    elif stage_shortcut == 'full':
-        stages_text = 'extract,govern,consolidate,validate,doctor,audit,plot'
-        plots_text = args.plots or 'all'
-        audits_text = args.audits or 'all'
-        # Peeling remains optional and is enabled only by --enable-peeling.
+    all_stages = ['extract', 'govern', 'consolidate', 'validate', 'doctor', 'plot']
+    if stage_shortcut in ('clinical', 'full'):
+        active_stages = list(all_stages)
+    elif stage_shortcut:
+        active_stages = [stage_shortcut]
     else:
-        stages_text = args.stages
-        plots_text = args.plots
-        audits_text = args.audits
+        active_stages = [s.strip().lower() for s in args.stages.split(',') if s.strip()]
+    active_plots = [p.strip().lower() for p in (args.plots or 'all').split(',') if p.strip()]
+    if 'all' in active_plots:
+        active_plots = ['modeb', 'modec']
 
-    active_stages = [s.strip().lower()
-                     for s in stages_text.split(',') if s.strip()]
-    active_plots = [p.strip().lower()
-                    for p in plots_text.split(',') if p.strip()]
-    active_audits = [a.strip().lower()
-                     for a in audits_text.split(',') if a.strip()]
-
-    if len(active_stages) == 1 and active_stages[0] == 'full':
-        active_stages = ['extract', 'govern', 'consolidate', 'validate', 'doctor', 'audit', 'plot']
-        if not active_plots:
-            active_plots = ['all']
-        if not active_audits:
-            active_audits = ['all']
-
-    valid_stages = {'extract', 'govern',
-                    'consolidate', 'validate', 'doctor', 'audit', 'plot'}
-    bad_stages = [s for s in active_stages if s not in valid_stages]
+    bad_stages = [s for s in active_stages if s not in all_stages]
     if bad_stages:
-        raise ValueError(
-            f'Unknown stage(s): {bad_stages}. Use extract, govern, consolidate, validate, doctor, audit, plot.')
+        raise ValueError(f'Unknown stage(s): {bad_stages}. Use {",".join(all_stages)}.')
+    bad_plots = [p for p in active_plots if p not in ('modeb', 'modec')]
+    if bad_plots:
+        raise ValueError(f'Unknown plot(s): {bad_plots}. Use modeb, modec or all.')
 
     # ---------------------------------------------------------------------
     # Time-window and folders
@@ -23330,14 +16274,10 @@ if __name__ == '__main__':
     CFG['roi_start_s'] = roi_start
     CFG['roi_end_s'] = roi_end
     CFG['v22l_plot_dpi'] = int(args.dpi)
-    CFG['temporal_dependency_null_permutations'] = int(
-        args.temporal_permutations)
     overflow_enabled = not bool(args.no_overflow)  # V2.7D: default unified plot export writes FIXED + OVERFLOW in the same run folder
     CFG['mode_a_overflow_enabled'] = overflow_enabled
     CFG['mode_e_overflow_enabled'] = overflow_enabled
-    CFG['v252_label_mode'] = str(args.label_mode)
-    CFG['v252_max_labels_per_bin'] = int(args.max_labels_per_bin)
-    CFG['v252_label_min_amp_uv'] = float(args.label_min_amp_uv)
+    CFG['v252_label_mode'] = 'marker-table'
 
     # V2.6F doctor-amplitude calibration overrides.
     # These do not change the clinical 400uV rule; they calibrate the WAV-derived
@@ -23362,14 +16302,10 @@ if __name__ == '__main__':
         CFG['human_reference_file'] = str(args.human_reference_file)
 
     # Production defaults: heavy research outputs stay off unless audit/full stage requests them.
-    CFG['v22j_export_mode_a_plots'] = 'plot' in active_stages and (
-        'modea' in active_plots or 'all' in active_plots)
-    CFG['v22j_export_mode_e_plots'] = 'plot' in active_stages and (
-        any(p in active_plots for p in ('modeb', 'modee', 'modef', 'all')))
-    CFG['v22j_export_template_gallery'] = 'plot' in active_stages and (
-        'gallery' in active_plots or 'all' in active_plots)
-    CFG['v22l_export_rc2b_temporal_audit'] = 'audit' in active_stages and (
-        'temporal' in active_audits or 'all' in active_audits)
+    CFG['v22j_export_mode_a_plots'] = False
+    CFG['v22j_export_mode_e_plots'] = 'plot' in active_stages and bool(active_plots)
+    CFG['v22j_export_template_gallery'] = False
+    CFG['v22l_export_rc2b_temporal_audit'] = False
     CFG['v22l_export_v21_full_timeline_outputs'] = False
     CFG['v22l_export_v21_alias_candidate_matrix'] = False
     CFG['v22l_export_v21_morphology_robustness'] = False
@@ -23400,7 +16336,6 @@ if __name__ == '__main__':
     dir_02_govern = os.path.join(internal_root, '02_Governance')
     dir_03_consolidate = os.path.join(internal_root, '03_Consolidation')
     dir_04_validate = os.path.join(internal_root, '04_Validation')
-    dir_04_audit = os.path.join(run_dir, '04_Deep_Audit')
     dir_04_plot = os.path.join(run_dir, '05_ABEF_Plots')
     dir_06_doctor = os.path.join(internal_root, '06_Doctor_Morphology')
     dir_07_canonical = os.path.join(run_dir, '07_Canonical_ABEF')
@@ -23414,22 +16349,18 @@ if __name__ == '__main__':
         guided_bins = [float(x) for x in range(
             int(math.floor(roi_start)), int(math.ceil(roi_end)))]
 
-    print('\n[SYSTEM] V2.10 clean native A/B/E/F pipeline initializing')
+    print('\n[SYSTEM] V2.10.4 Mode B/C pipeline initializing')
     print(f'  WAV: {args.wav}')
     print(f'  ROI: [{roi_start:.3f}, {roi_end:.3f}) s')
     print(f'  Run Dir: {run_dir}')
     print(f'  Stages: {active_stages}')
     print(f'  Plots: {active_plots if active_plots else "none"}')
-    print(f'  Audits: {active_audits if active_audits else "none"}')
     print(f'  Doctor reference: {args.doctor_reference}')
     print(f'  Doctor amp calibration factor: {CFG.get("v26f_doctor_amp_calibration_factor", 1.0)}')
     print(f'  Doctor morphology window: pre={CFG.get("v26f_doctor_pre_ms", CFG.get("v26e_event_pre_ms"))}ms post={CFG.get("v26f_doctor_post_ms", CFG.get("v26e_event_post_ms"))}ms')
     print(f'  Doctor clean baseline min score: {CFG.get("v26e_baseline_recovery_min_score", 0.65)}')
     print(f'  ROI-only filtering: ON | Cache: {cache_file}')
-    print(
-        f'  Peeling: {CFG.get("v25_enable_peeling", False)} | TemporalPerm={CFG.get("temporal_dependency_null_permutations")}')
-    print(f'  Consolidated plotting: {bool(args.use_consolidated)}')
-    print(f'  Validated metadata: {bool(args.use_validated)}')
+    print(f'  Peeling: {CFG.get("v25_enable_peeling", False)}')
     print(
         f'  Overflow plots: {overflow_enabled} | LabelMode={CFG.get("v252_label_mode")} | Marker CSV: ON')
 
@@ -23443,11 +16374,8 @@ if __name__ == '__main__':
             'run_dir': run_dir,
             'stages': active_stages,
             'plots': active_plots,
-            'audits': active_audits,
             'overflow': overflow_enabled,
             'label_mode': CFG.get('v252_label_mode'),
-            'use_consolidated': bool(args.use_consolidated),
-            'use_validated': bool(args.use_validated),
             'cache_file': cache_file,
             'guided_bins': guided_bins,
             'doctor_reference': args.doctor_reference,
@@ -23535,7 +16463,7 @@ if __name__ == '__main__':
         print(
             f"  -> Candidate events: {len(peaks_roi)} | Families: {len(result['units'])}")
 
-    if any(s in active_stages for s in ('govern', 'consolidate', 'validate', 'doctor', 'audit', 'plot')) and not os.path.exists(cache_file):
+    if any(s in active_stages for s in ('govern', 'consolidate', 'validate', 'doctor', 'plot')) and not os.path.exists(cache_file):
         raise FileNotFoundError(
             f"Extraction cache not found: {cache_file}\nRun extract first, or provide --run-dir pointing to an existing V2_7D_Pipeline_Run folder."
         )
@@ -23705,69 +16633,7 @@ if __name__ == '__main__':
         print(f"  -> Reference match audit: {os.path.basename(doctor['paths']['match'])}")
         print(f"  -> V2.7D clinical morphology outputs saved: {dir_06_doctor}")
         print(f"  -> V2.10 canonical ledger: {v210_paths['ledger']}")
-        print(f"  -> Plain-English Mode F review workbook: {v210_paths['review_xlsx']}")
-
-    # ---------------------------------------------------------------------
-    # STAGE 4B: Deep audits from cache only
-    # ---------------------------------------------------------------------
-    if 'audit' in active_stages:
-        print('\n[STAGE 4B] Optional deep audits from cache')
-        os.makedirs(dir_04_audit, exist_ok=True)
-        with open(cache_file, 'rb') as f:
-            cache = pickle.load(f)
-
-        event_feat_map = None
-        if any(a in active_audits for a in ('cross', 'rc4', 'temporal', 'all')):
-            print('  -> Running Phase 1B-M event/family qEMG audit')
-            event_csv, event_feat_map = write_v20_phase1BM_event_qemg(
-                dir_04_audit, cache['master_event_table'], cache['units_data'], cache['filt_roi'], cache['fs'], CFG
-            )
-            fam_csv = write_v20_phase1BM_family_qemg(
-                dir_04_audit, cache['units_data'], event_feat_map, CFG
-            )
-            print(f"     Event qEMG: {os.path.basename(event_csv)}")
-            print(f"     Family qEMG: {os.path.basename(fam_csv)}")
-
-        if any(a in active_audits for a in ('cross', 'rc4', 'all')):
-            print('  -> Running cross-template audit')
-            cross_csv = write_v20_phase1BM_cross_template_audit(
-                dir_04_audit, cache['master_event_table'], cache['units_data'], cache['filt_roi'], cache['fs'], CFG
-            )
-            print(f"     Cross-template: {os.path.basename(cross_csv)}")
-        else:
-            cross_csv = None
-            fam_csv = None
-
-        if any(a in active_audits for a in ('rc4', 'all')):
-            if fam_csv is None or cross_csv is None:
-                raise RuntimeError(
-                    'RC4 audit requires family qEMG and cross-template audit. Include --audits rc4 or all.')
-            print('  -> Running RC4 evidence scoring')
-            run_v20_rc4_evidence_scoring(
-                dir_04_audit, cache['master_event_table'], fam_csv, cross_csv, CFG
-            )
-
-        if any(a in active_audits for a in ('temporal', 'all')):
-            if event_feat_map is None:
-                _, event_feat_map = write_v20_phase1BM_event_qemg(
-                    dir_04_audit, cache['master_event_table'], cache['units_data'], cache['filt_roi'], cache['fs'], CFG
-                )
-            print('  -> Running RC2B temporal dependency audit')
-            temporal_agg_path, temporal_event_path = write_v20_phase1BM_RC2B_temporal_dependency_audit(
-                output_dir=dir_04_audit,
-                master_event_table=cache['master_event_table'],
-                event_features_map=event_feat_map,
-                roi_start=roi_start,
-                roi_end=roi_end,
-                CFG=CFG,
-                units_data=cache['units_data'],
-            )
-            print(
-                f"     Temporal aggregate: {os.path.basename(temporal_agg_path)}")
-            print(
-                f"     Temporal events: {os.path.basename(temporal_event_path)}")
-
-        print(f"  -> Deep audit outputs saved: {dir_04_audit}")
+        print(f"  -> Plain-English Mode C review workbook: {v210_paths['review_xlsx']}")
 
     # ---------------------------------------------------------------------
     # STAGE 5: Read-only plotting from cache
@@ -23779,7 +16645,7 @@ if __name__ == '__main__':
         with open(cache_file, 'rb') as f:
             cache = pickle.load(f)
 
-        governed_requested = any(p in active_plots for p in ('modeb', 'modee', 'modef', 'all'))
+        governed_requested = bool(active_plots)
         v210_ledger = None
         v210_validation = None
         if governed_requested:
@@ -23799,74 +16665,16 @@ if __name__ == '__main__':
                 with open(cache_file, 'wb') as f:
                     pickle.dump(cache, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-        # Mode A remains the forensic/raw audit layer. Modes B/E/F are immutable views of the canonical ledger.
-        # Therefore --use-consolidated is applied ONLY to Mode E, not Mode A.
-        # V2.6B: force Mode A plotting copies to use true Level-1 labels, not presentation aliases.
-        table_raw_for_modea = [dict(r) for r in (
-            cache.get('master_event_table') or [])]
-        for r in table_raw_for_modea:
-            raw_lab = str(r.get('level_1_label') or r.get('v22j_raw_level1_label') or r.get(
-                'v254_raw_family') or r.get('label') or '').strip()
-            if raw_lab and raw_lab.lower() != 'nan':
-                r['v21_display_label'] = raw_lab
-                r['display_label'] = raw_lab
-                r['presentation_label'] = raw_lab
-                r['V22L_ModeE_Display_Row'] = raw_lab
-                r['V22H_ModeE_Label'] = raw_lab
-        table_modee = cache.get('master_event_table')
-        if args.use_consolidated:
-            table_modee = cache.get('master_event_table_consolidated')
-            if table_modee is None:
-                print(
-                    '  [WARNING] Consolidated table not found in cache. Mode E falling back to governed table.')
-                table_modee = cache.get('master_event_table')
-            else:
-                # Non-destructive plotting copy: Mode E shows consolidated clinical families.
-                table_modee = [dict(r) for r in table_modee]
-                for r in table_modee:
-                    c_label = _v254_modee_clean_display_family(r.get('v254_clinical_display_family') or r.get(
-                        'v254_raw_family') or r.get('level_1_label', ''))
-                    r['v21_display_label'] = c_label
-                    r['display_label'] = c_label
-                    r['presentation_label'] = c_label
-                    r['V22L_ModeE_Display_Row'] = c_label
-                    r['V22H_ModeE_Label'] = c_label
-
-        if args.use_validated:
-            validation_rows = cache.get('validation_v26_phenotype') or cache.get(
-                'validation_v26_confidence') or []
-            if not validation_rows:
-                print(
-                    '  [WARNING] V2.6 validation metadata not found in cache. Run --stages "validate" first for phenotype/confidence/adjudication columns.')
-            if table_modee is not None:
-                table_modee = _v26_attach_validation_to_rows(
-                    [dict(r) for r in table_modee], validation_rows)
-            adjudication_rows = cache.get('validation_v26c_noise_wave_adjudication') or []
-            if adjudication_rows:
-                table_raw_for_modea = _v26d_attach_event_adjudication_to_rows(
-                    [dict(r) for r in table_raw_for_modea], adjudication_rows)
-                if table_modee is not None:
-                    table_modee = _v26d_attach_event_adjudication_to_rows(
-                        [dict(r) for r in table_modee], adjudication_rows)
-
-        # V2.6V: Mode E can display doctor morphology labels from the doctor-stage cache.
-        # Mode A is intentionally not touched.
-        if table_modee is not None and bool(CFG.get('v26v_modee_doctor_morphology_overlay', True)):
-            table_modee = _v26v_attach_doctor_morphology_overlay_to_modee_rows(
-                [dict(r) for r in table_modee], cache, CFG
-            )
-
         table_modeb = _v210_attach_ledger(cache.get('master_event_table') or [], v210_ledger, 'B') if v210_ledger is not None else []
-        table_modee = _v210_attach_ledger(table_modee or cache.get('master_event_table') or [], v210_ledger, 'E') if v210_ledger is not None else []
         table_modef = _v210_attach_ledger(cache.get('master_event_table') or [], v210_ledger, 'F') if v210_ledger is not None else []
 
-        def _render_v210_governed_mode(mode, table):
-            mode_dir = os.path.join(dir_04_plot, f'Mode_{mode}', 'Results')
+        def _render_v210_governed_mode(mode, table, name):
+            mode_dir = os.path.join(dir_04_plot, f'Mode_{name}', 'Results')
             os.makedirs(mode_dir, exist_ok=True)
             for b in guided_bins:
                 b_txt = str(b).replace('.', '_')
                 marker_rows = []
-                fixed_out = os.path.join(mode_dir, f'Mode{mode}_{b_txt}s_FIXED.png')
+                fixed_out = os.path.join(mode_dir, f'Mode{name}_{b_txt}s_FIXED.png')
                 plot_v210_governed_clinical_bin(
                     cache['filt_roi'], b, cache['fs'], roi_start, roi_end,
                     fixed_out, cache['units_data'], table, mode,
@@ -23875,12 +16683,12 @@ if __name__ == '__main__':
                         tkeo_noise=cache.get('tkeo_noise'),
                     )
                 plot_inventory_rows.append({
-                    'pipeline_version': V210_VERSION, 'mode': f'Mode{mode}',
+                    'pipeline_version': V210_VERSION, 'mode': f'Mode{name}',
                     'bin_start_s': float(b), 'view': 'FIXED',
                     'plot_file': fixed_out, 'same_run_fixed_overflow': bool(overflow_enabled),
                 })
                 if overflow_enabled:
-                    overflow_out = os.path.join(mode_dir, f'Mode{mode}_{b_txt}s_OVERFLOW.png')
+                    overflow_out = os.path.join(mode_dir, f'Mode{name}_{b_txt}s_OVERFLOW.png')
                     plot_v210_governed_clinical_bin(
                         cache['filt_roi'], b, cache['fs'], roi_start, roi_end,
                         overflow_out, cache['units_data'], table, mode,
@@ -23889,69 +16697,19 @@ if __name__ == '__main__':
                         tkeo_noise=cache.get('tkeo_noise'),
                     )
                     plot_inventory_rows.append({
-                        'pipeline_version': V210_VERSION, 'mode': f'Mode{mode}',
+                        'pipeline_version': V210_VERSION, 'mode': f'Mode{name}',
                         'bin_start_s': float(b), 'view': 'OVERFLOW',
                         'plot_file': overflow_out, 'same_run_fixed_overflow': True,
                     })
                 write_v252_display_marker_table_csv(
-                    os.path.join(mode_dir, f'Mode{mode}_{b_txt}s_MARKER_TABLE.csv'), marker_rows
+                    os.path.join(mode_dir, f'Mode{name}_{b_txt}s_MARKER_TABLE.csv'), marker_rows
                 )
-            print(f'  -> Rendered native Mode {mode}: {len(guided_bins)} bins')
+            print(f'  -> Rendered native Mode {name}: {len(guided_bins)} bins')
 
-        if any(p in active_plots for p in ('modeb', 'all')):
-            _render_v210_governed_mode('B', table_modeb)
-        if any(p in active_plots for p in ('modee', 'all')):
-            _render_v210_governed_mode('E', table_modee)
-        if any(p in active_plots for p in ('modef', 'all')):
-            _render_v210_governed_mode('F', table_modef)
-
-        if any(p in active_plots for p in ('modea', 'all')):
-            modea_dir = os.path.join(dir_04_plot, 'Mode_A')
-            modea_results_dir = os.path.join(modea_dir, 'Results')
-            os.makedirs(modea_results_dir, exist_ok=True)
-            plot_engine = MUAPSortingEngine(fs=cache['fs'])
-            for b in guided_bins:
-                b_txt = str(b).replace('.', '_')
-                marker_rows = []
-
-                fixed_out = os.path.join(
-                    modea_results_dir, f"ModeA_{b_txt}s_FIXED.png")
-                plot_v18_mode_a_bin_audit(
-                    cache['filt_roi'], cache['tkeo_sig'], cache['tkeo_noise'], cache['peaks_roi'], cache['assignments_roi'],
-                    cache['units_data'], bin_start_s=b, fs=cache['fs'], roi_start=roi_start, roi_end=roi_end,
-                    out_path=fixed_out, engine=plot_engine, overflow=False, event_registry_ids=cache.get('event_registry_ids'),
-                    f_groups=cache.get('groups'), unit_to_f=cache.get('unit_to_f'),
-                    master_event_table=table_raw_for_modea, display_marker_table=marker_rows
-                )
-                plot_inventory_rows.append({'pipeline_version':V210_VERSION,'mode':'ModeA','bin_start_s':float(b),'view':'FIXED','plot_file':fixed_out,'same_run_fixed_overflow':bool(overflow_enabled)})
-
-                if overflow_enabled:
-                    overflow_out = os.path.join(
-                        modea_results_dir, f"ModeA_{b_txt}s_OVERFLOW.png")
-                    plot_v18_mode_a_bin_audit(
-                        cache['filt_roi'], cache['tkeo_sig'], cache['tkeo_noise'], cache['peaks_roi'], cache['assignments_roi'],
-                        cache['units_data'], bin_start_s=b, fs=cache['fs'], roi_start=roi_start, roi_end=roi_end,
-                        out_path=overflow_out, engine=plot_engine, overflow=True, event_registry_ids=cache.get('event_registry_ids'),
-                        f_groups=cache.get('groups'), unit_to_f=cache.get('unit_to_f'),
-                        master_event_table=table_raw_for_modea
-                    )
-                    plot_inventory_rows.append({'pipeline_version':V210_VERSION,'mode':'ModeA','bin_start_s':float(b),'view':'OVERFLOW','plot_file':overflow_out,'same_run_fixed_overflow':True})
-                    print(f"  -> Rendered Mode A fixed + overflow bin: {b}")
-                else:
-                    print(f"  -> Rendered Mode A fixed bin: {b}")
-
-                write_v252_display_marker_table_csv(
-                    os.path.join(
-                        modea_results_dir, f"ModeA_{b_txt}s_MARKER_TABLE.csv"), marker_rows
-                )
-
-        if any(p in active_plots for p in ('gallery', 'all')):
-            out = os.path.join(dir_04_plot, 'ModeD_Gallery.png')
-            plot_v183_mode_d_grouped_template_gallery(
-                cache['units_data'], cache['fs'], out, cache.get(
-                    'groups', []), cache.get('unit_to_f', {})
-            )
-            print('  -> Rendered Mode D gallery')
+        if 'modeb' in active_plots:
+            _render_v210_governed_mode('B', table_modeb, 'B')
+        if 'modec' in active_plots:
+            _render_v210_governed_mode('F', table_modef, 'C')  # internal ledger key F = public Mode C
 
         if plot_inventory_rows:
             inventory_path = os.path.join(dir_04_plot, 'V2_10_1_ABEF_Plot_Inventory.csv')
@@ -23964,5 +16722,5 @@ if __name__ == '__main__':
         with open(canonical_validation_path, 'r', encoding='utf-8') as f:
             final_validation = json.load(f)
         if final_validation.get('validation_status') == 'passed':
-            _v210_clean_internal_outputs(internal_root, keep_internal=bool(args.keep_internal_legacy))
-    print('\n[SUCCESS] V2.10 clean native A/B/E/F pipeline execution finished.')
+            _v210_clean_internal_outputs(internal_root, keep_internal=False)
+    print('\n[SUCCESS] V2.10.4 Mode B/C pipeline execution finished.')
