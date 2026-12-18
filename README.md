@@ -52,7 +52,7 @@ Research decision support only. Flags are for physician review and are not a dia
 
 ## Integrity
 
-SHA-256 of `extraction_engine.py`: `987e4b2acc15962d3bd35758cd021bbc0a2096e9cf0cff3f617a7138fef87c00`
+SHA-256 of `extraction_engine.py`: `f9f22e77b858d8e7563e32f4c716a1f480e35be778ae1b788038659a20b4c207`
 
 ## Licence
 
